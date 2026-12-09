@@ -9,7 +9,8 @@
     "ts/doc",
     "ts/test-integration",
     "ts/voidmerge-client",
-    "ts/voidmerge-code"
+    "ts/voidmerge-code",
+    "ts/voidmerge-types"
   ],
   "devDependencies": {
     "@types/jest": "^30.0.0",

@@ -15,5 +15,7 @@ node_modules
 /ts/voidmerge-client/docs
 /ts/voidmerge-code/dist
 /ts/voidmerge-code/docs
+/ts/voidmerge-types/dist
+/ts/voidmerge-types/docs
 tsconfig.tsbuildinfo
 opencode.json
