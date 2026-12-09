@@ -1,0 +1,25 @@
+{
+  "name": "@voidmerge/voidmerge-cli",
+  "version": "0.0.27",
+  "description": "VoidMerge command line tool.",
+  "license": "(MIT or Apache-2.0)",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "bin": {
+    "vm": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "npm run build --include-workspace-root -w",
+    "test": "npm test --include-workspace-root -w"
+  },
+  "dependencies": {
+    "@voidmerge/voidmerge-client": "^0.0.27",
+    "@voidmerge/voidmerge-types": "^0.0.27",
+    "commander": "^14.0.0"
+  }
+}

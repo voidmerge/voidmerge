@@ -8,6 +8,7 @@
     "ts/demo/post-quantum",
     "ts/doc",
     "ts/test-integration",
+    "ts/voidmerge-cli",
     "ts/voidmerge-client",
     "ts/voidmerge-code",
     "ts/voidmerge-types"

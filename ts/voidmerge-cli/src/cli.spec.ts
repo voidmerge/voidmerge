@@ -1,0 +1,190 @@
+import { spawn } from "node:child_process";
+import { VmNodeTestServer } from "@voidmerge/voidmerge-client/vm-node-test-server";
+
+/// since the test server is spawned via `cargo run` it may take a while
+const TIMEOUT = 60000;
+
+const CLI = new URL("./cli.js", import.meta.url).pathname;
+const OBJ_SIMPLE = "ts/test-integration/dist/bundle-obj-simple.js";
+
+interface CliResult {
+  code: number;
+  stdout: Buffer;
+  stderr: Buffer;
+}
+
+function runCli(args: string[], input?: Uint8Array): Promise<CliResult> {
+  return new Promise((res, rej) => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.startsWith("VM_")) {
+        delete env[key];
+      }
+    }
+    const proc = spawn(process.execPath, [CLI, ...args], { env });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    proc.stdout.on("data", (d) => stdout.push(d));
+    proc.stderr.on("data", (d) => stderr.push(d));
+    proc.on("error", rej);
+    proc.on("close", (code) =>
+      res({
+        code: code ?? 0,
+        stdout: Buffer.concat(stdout),
+        stderr: Buffer.concat(stderr),
+      }),
+    );
+    if (input) {
+      proc.stdin.write(input);
+    }
+    proc.stdin.end();
+  });
+}
+
+describe("voidmerge-cli", () => {
+  let vm: VmNodeTestServer | null = null;
+  let url = "";
+
+  const teardown = async () => {
+    if (!vm) {
+      return;
+    }
+    await vm.kill();
+    vm = null;
+  };
+
+  const setup = async (bundle: string) => {
+    await teardown();
+    vm = await VmNodeTestServer.spawn(bundle);
+    url = `http://127.0.0.1:${vm.port()}`;
+  };
+
+  afterEach(async () => {
+    await teardown();
+  });
+
+  it(
+    "prints version",
+    async () => {
+      const res = await runCli(["version"]);
+      expect(res.code).toEqual(0);
+      expect(res.stdout.toString().trim()).toEqual("vm 0.0.27");
+
+      const flag = await runCli(["--version"]);
+      expect(flag.stdout.toString().trim()).toEqual("vm 0.0.27");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "requires a url",
+    async () => {
+      const res = await runCli(["health"]);
+      expect(res.code).not.toEqual(0);
+      expect(res.stderr.toString()).toContain("--url");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "health",
+    async () => {
+      await setup(OBJ_SIMPLE);
+      const health = await runCli(["health", "--url", url]);
+      expect(health.code).toEqual(0);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "obj-put / obj-get / obj-list",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          "bob",
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+      const putMeta = put.stderr.toString().trim();
+      expect(putMeta).toMatch(/^#vm#meta#c\/test\/bob\/.*#$/);
+
+      const get = await runCli([
+        "obj-get",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--app-path",
+        "bob",
+      ]);
+      expect(get.code).toEqual(0);
+      expect(get.stdout.toString()).toEqual("hello");
+      expect(get.stderr.toString()).toContain("#vm#meta#c/test/bob/");
+
+      const list = await runCli([
+        "obj-list",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--prefix",
+        "b",
+      ]);
+      expect(list.code).toEqual(0);
+      expect(list.stdout.toString()).toContain("c/test/bob/");
+      expect(list.stderr.toString().trim()).toEqual("#vm#list-count#1#");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "ctx-setup / ctx-config",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const setupRes = await runCli([
+        "ctx-setup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--ctx-admin",
+        "test",
+      ]);
+      expect(setupRes.code).toEqual(0);
+
+      const configRes = await runCli([
+        "ctx-config",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--ctx-admin",
+        "test",
+        "--code-file",
+        OBJ_SIMPLE,
+      ]);
+      expect(configRes.code).toEqual(0);
+    },
+    TIMEOUT,
+  );
+});
