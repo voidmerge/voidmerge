@@ -126,8 +126,6 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/Ok"
-        "400":
-          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -157,8 +155,6 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/Ok"
-        "400":
-          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -185,6 +181,8 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/ObjList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -210,6 +208,8 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/ObjList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -251,7 +251,8 @@ paths:
       description: |
         Store raw object data. Requires a ctxadmin token.
 
-        The catch-all `path` is expected to have the form
+        The `path` parameter is a catch-all: it may contain multiple
+        `/`-separated segments. It is expected to have the form
         `{appPath}/{createdSecs}/{expiresSecs}`. The finalized metadata path
         (with the computed byte length) is returned as plain text.
       parameters:
@@ -273,8 +274,6 @@ paths:
             text/plain:
               schema:
                 $ref: "#/components/schemas/ObjMeta"
-        "400":
-          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -360,8 +359,6 @@ paths:
             application/msgpack:
               schema:
                 $ref: "#/components/schemas/Message"
-        "404":
-          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
       x-websocket:
@@ -432,6 +429,9 @@ paths:
         (the portion after `/{ctx}/`) are forwarded as `method` and `path`.
         The handler's response status, headers, and body are returned
         verbatim.
+
+        The `{path}` parameter is a catch-all: it may contain multiple
+        `/`-separated segments.
 
         Note: the server routes *all* HTTP methods here, but this document
         only describes `GET` and `PUT`, which are the methods used by the
@@ -672,7 +672,7 @@ components:
           minimum: 1048576
           description: |
             Maximum heap size, in bytes, for function invocations. Must be at
-            least 1 MiB and less than `u32::MAX` MiB.
+            least 1 MiB and at most `u32::MAX` MiB.
       required:
         - c
 
