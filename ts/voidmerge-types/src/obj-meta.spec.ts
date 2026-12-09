@@ -12,14 +12,16 @@ describe("ObjMeta", () => {
     });
   });
 
-  it("parses an app path containing slashes", () => {
-    expect(parseObjMeta("c/my-ctx/a/b/c/1/2/3")).toEqual({
+  it("treats appPath as a single segment (matching rust)", () => {
+    // The rust accessor is `split('/').nth(2)`, so a `/` in the app path
+    // shifts the numeric components rather than extending the app path.
+    expect(parseObjMeta("c/my-ctx/a/b/1/2/3")).toEqual({
       sysPrefix: "c",
       ctx: "my-ctx",
-      appPath: "a/b/c",
-      createdSecs: 1,
-      expiresSecs: 2,
-      byteLength: 3,
+      appPath: "a",
+      createdSecs: 0,
+      expiresSecs: 1,
+      byteLength: 2,
     });
   });
 
@@ -27,7 +29,7 @@ describe("ObjMeta", () => {
     const parts = {
       sysPrefix: "c",
       ctx: "my-ctx",
-      appPath: "hello/world",
+      appPath: "hello",
       createdSecs: 1735689600,
       expiresSecs: 0,
       byteLength: 5,
@@ -35,7 +37,19 @@ describe("ObjMeta", () => {
     expect(parseObjMeta(formatObjMeta(parts))).toEqual(parts);
   });
 
-  it("rejects a malformed path", () => {
-    expect(() => parseObjMeta("c/my-ctx")).toThrow();
+  it("floors byteLength and clamps negatives to zero", () => {
+    expect(parseObjMeta("c/x/a/1/0/5.9").byteLength).toEqual(5);
+    expect(parseObjMeta("c/x/a/1/0/-3").byteLength).toEqual(0);
+  });
+
+  it("defaults missing components to zero (matching rust accessors)", () => {
+    expect(parseObjMeta("c/my-ctx")).toEqual({
+      sysPrefix: "c",
+      ctx: "my-ctx",
+      appPath: "",
+      createdSecs: 0,
+      expiresSecs: 0,
+      byteLength: 0,
+    });
   });
 });

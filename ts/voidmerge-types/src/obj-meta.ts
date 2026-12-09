@@ -9,9 +9,9 @@
  * {sysPrefix}/{ctx}/{appPath}/{createdSecs}/{expiresSecs}/{byteLength}
  * ```
  *
- * `sysPrefix` is `c` for application objects. Because `appPath` is a catch-all
- * that may itself contain `/`-separated segments, parsing is done from the
- * right.
+ * `sysPrefix` is `c` for application objects. Every component is a single
+ * `/`-separated segment: in particular `appPath` may not contain `/` (the
+ * server validates it with `safe_str`, which only allows `[a-zA-Z0-9-_.~]`).
  */
 export type ObjMeta = string;
 
@@ -38,24 +38,22 @@ export function formatObjMeta(parts: ObjMetaParts): ObjMeta {
 
 /**
  * Parse an {@link ObjMeta} path into its components.
+ *
+ * Mirrors the server's `ObjMeta` accessors (`rs/voidmerge/src/obj.rs`), which
+ * read `appPath` from the third `/`-separated segment. Missing/invalid
+ * numeric components fall back to `0`.
  */
 export function parseObjMeta(meta: ObjMeta): ObjMetaParts {
   const parts = meta.split("/");
-  if (parts.length < 6) {
-    throw new Error(`invalid ObjMeta: ${meta}`);
-  }
-
-  const byteLength = parts[parts.length - 1];
-  const expiresSecs = parts[parts.length - 2];
-  const createdSecs = parts[parts.length - 3];
-  const appPath = parts.slice(2, parts.length - 3).join("/");
-
+  const byteLength = parseFloat(parts[5] ?? "");
   return {
-    sysPrefix: parts[0],
-    ctx: parts[1],
-    appPath,
-    createdSecs: parseFloat(createdSecs),
-    expiresSecs: parseFloat(expiresSecs),
-    byteLength: parseFloat(byteLength),
+    sysPrefix: parts[0] ?? "",
+    ctx: parts[1] ?? "",
+    appPath: parts[2] ?? "",
+    createdSecs: parseFloat(parts[3] ?? "") || 0,
+    expiresSecs: parseFloat(parts[4] ?? "") || 0,
+    byteLength: Number.isNaN(byteLength)
+      ? 0
+      : Math.floor(Math.max(0, byteLength)),
   };
 }

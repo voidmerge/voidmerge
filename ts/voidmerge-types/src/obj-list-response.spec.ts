@@ -14,9 +14,9 @@ describe("ObjListResponse", () => {
 
   it("uses the metaList wire key", () => {
     expect(
-      new ObjListResponse({ metaList: ["c/x/a/uwu/1/0/5"] }).toWire(),
+      new ObjListResponse({ metaList: ["c/x/uwu/1/0/5"] }).toWire(),
     ).toEqual({
-      metaList: ["c/x/a/uwu/1/0/5"],
+      metaList: ["c/x/uwu/1/0/5"],
     });
   });
 
