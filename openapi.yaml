@@ -1,0 +1,771 @@
+openapi: 3.1.0
+
+info:
+  title: VoidMerge HTTP API
+  version: 0.0.27
+  summary: REST/HTTP API exposed by the VoidMerge Rust server.
+  description: |
+    The HTTP API exposed by the VoidMerge Rust server (`vm serve`).
+
+    ## Paths
+
+    Most application routes are scoped to a context (`ctx`):
+
+    ```
+    /{ctx}/...
+    ```
+
+    Administrative routes live either at the root (`/ctx-setup`) or under a
+    reserved `_vm_` path segment (`/{ctx}/_vm_/...`).
+
+    ## Encoding
+
+    Several request bodies and responses are encoded as **MessagePack**
+    (`application/msgpack`) using `rmp-serde`'s *named* representation:
+    structs are encoded as maps keyed by their short wire field names (for
+    example `CtxSetup` uses the keys `c`, `d`, `x`, `t`, and `h`). The schemas
+    in this document use those same short wire keys. Byte payloads are
+    MessagePack `bin` values and are modeled as `type: string` with
+    `format: binary`.
+
+    Raw object data (for example `obj-put`) is sent and received as
+    `application/octet-stream`. A few simple endpoints return plain text
+    (`text/plain`).
+
+    ## Authentication
+
+    API tokens are passed as `Authorization: Bearer <token>`.
+
+    - **Sysadmin** tokens authorize server-wide operations.
+    - **Ctxadmin** tokens authorize operations scoped to a single context.
+
+    Some routes (health, `msg-listen`, and context function routes) do not
+    check a token at the HTTP layer.
+
+    ## Errors
+
+    Error responses have a plain-text body and use a status code mapped from
+    the underlying error kind:
+
+    | Status | Meaning                       |
+    | ------ | ----------------------------- |
+    | 400    | Invalid input/data            |
+    | 401    | Unauthorized (bad token)      |
+    | 404    | Not found                     |
+    | 409    | Conflict (retry)              |
+    | 413    | Payload too large             |
+    | 429    | Quota exceeded                |
+    | 500    | Internal server error         |
+
+    The maximum request body size is 10 MiB. CORS is enabled and reflects the
+    request `Origin` and `Access-Control-Request-Headers`.
+  license:
+    name: MIT OR Apache-2.0
+    identifier: MIT OR Apache-2.0
+  contact:
+    name: Void Merge, LLC
+    url: https://voidmerge.com
+
+servers:
+  - url: http://localhost:8080
+    description: Default server address
+
+externalDocs:
+  description: VoidMerge Handbook
+  url: https://voidmerge.com/book
+
+tags:
+  - name: health
+    description: Server health checks.
+  - name: admin
+    description: Server- and context-level administration.
+  - name: object-store
+    description: Context object store operations.
+  - name: messaging
+    description: Context message channels.
+  - name: functions
+    description: Context function invocations.
+
+paths:
+  "/":
+    get:
+      tags: [health]
+      operationId: health
+      summary: Health check
+      description: A general, non-context-specific health check.
+      security: []
+      responses:
+        "200":
+          description: The server is healthy.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Ok
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/ctx-setup":
+    put:
+      tags: [admin]
+      operationId: ctxSetupPut
+      summary: Set up a context (sysadmin)
+      description: |
+        Create, update, or delete a context. Requires a sysadmin token.
+
+        If `d` is `true`, all other fields are ignored and the context is
+        deleted.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/msgpack:
+            schema:
+              $ref: "#/components/schemas/CtxSetup"
+      responses:
+        "200":
+          $ref: "#/components/responses/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/{ctx}/_vm_/config":
+    put:
+      tags: [admin]
+      operationId: ctxConfigPut
+      summary: Configure a context (ctxadmin)
+      description: |
+        Configure the Javascript code and environment for a context. Requires
+        a ctxadmin token.
+
+        The target context is taken from the `c` field of the request body;
+        the `{ctx}` path segment is not used for authorization.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/msgpack:
+            schema:
+              $ref: "#/components/schemas/CtxConfig"
+      responses:
+        "200":
+          $ref: "#/components/responses/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/{ctx}/_vm_/obj-list":
+    get:
+      tags: [object-store]
+      operationId: objListAll
+      summary: List all object metadata in a context (ctxadmin)
+      description: |
+        List object metadata for the whole context. Requires a ctxadmin token.
+
+        A trailing-slash variant (`GET /{ctx}/_vm_/obj-list/`) is also
+        accepted.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/CreatedGt"
+        - $ref: "#/components/parameters/Limit"
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/ObjList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/{ctx}/_vm_/obj-list/{app_path_prefix}":
+    get:
+      tags: [object-store]
+      operationId: objList
+      summary: List object metadata by app-path prefix (ctxadmin)
+      description: |
+        List object metadata whose app path starts with `app_path_prefix`.
+        Requires a ctxadmin token.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/AppPathPrefix"
+        - $ref: "#/components/parameters/CreatedGt"
+        - $ref: "#/components/parameters/Limit"
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/ObjList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/{ctx}/_vm_/obj-get/{app_path}":
+    get:
+      tags: [object-store]
+      operationId: objGet
+      summary: Get an object from a context store (ctxadmin)
+      description: |
+        Fetch an object's metadata and raw data. Requires a ctxadmin token.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/AppPath"
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The object metadata and raw data.
+          content:
+            application/msgpack:
+              schema:
+                $ref: "#/components/schemas/ObjGetResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/{ctx}/_vm_/obj-put/{path}":
+    put:
+      tags: [object-store]
+      operationId: objPut
+      summary: Put an object into a context store (ctxadmin)
+      description: |
+        Store raw object data. Requires a ctxadmin token.
+
+        The catch-all `path` is expected to have the form
+        `{appPath}/{createdSecs}/{expiresSecs}`. The finalized metadata path
+        (with the computed byte length) is returned as plain text.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/ObjPutPath"
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: The finalized metadata path of the stored object.
+          content:
+            text/plain:
+              schema:
+                $ref: "#/components/schemas/ObjMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/_vm_/obj-backup-full":
+    get:
+      tags: [admin]
+      operationId: objBackupFull
+      summary: Back up the entire server (sysadmin)
+      description: |
+        Generate a full backup file on the server's local filesystem.
+        Requires a sysadmin token.
+
+        A trailing-slash variant (`GET /_vm_/obj-backup-full/`) is also
+        accepted.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/Ok"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/_vm_/obj-restore-full":
+    get:
+      tags: [admin]
+      operationId: objRestoreFull
+      summary: Restore the entire server (sysadmin)
+      description: |
+        Restore a full backup file from the server's local filesystem.
+        Requires a sysadmin token.
+
+        **WARNING:** this restores the raw data, but any new contexts will not
+        be running until the server is restarted.
+
+        A trailing-slash variant (`GET /_vm_/obj-restore-full/`) is also
+        accepted.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/Ok"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/{ctx}/_vm_/msg-listen/{msg_id}":
+    get:
+      tags: [messaging]
+      operationId: msgListen
+      summary: Listen to a message channel (WebSocket)
+      description: |
+        Upgrade the connection to a WebSocket and stream messages from the
+        given context message channel.
+
+        The server sends binary frames, each a MessagePack-encoded
+        [`Message`](#/components/schemas/Message). The server sends WebSocket
+        pings every 5 seconds and closes the connection if no pong is received
+        within 10 seconds. Any non-ping/pong frame sent by the client closes
+        the connection.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/MsgId"
+      security: []
+      responses:
+        "101":
+          description: |
+            Switching Protocols; the WebSocket is established. Subsequent
+            binary frames carry a MessagePack-encoded `Message`.
+          content:
+            application/msgpack:
+              schema:
+                $ref: "#/components/schemas/Message"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+      x-websocket:
+        frames:
+          - direction: server-to-client
+            type: binary
+            schema:
+              $ref: "#/components/schemas/Message"
+        pingIntervalSeconds: 5
+        pongTimeoutSeconds: 10
+
+  "/{ctx}":
+    get:
+      tags: [functions]
+      operationId: fnDefGet
+      summary: Invoke a context function at the context root (GET)
+      description: |
+        Invoke the context's function handler with an empty path. All request
+        headers are forwarded to the handler as `headers`; the request method
+        and path (empty in this case) are forwarded as `method` and `path`.
+        The handler's response status, headers, and body are returned
+        verbatim.
+
+        A trailing-slash variant (`GET /{ctx}/`) is also accepted.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/FnOk"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [functions]
+      operationId: fnDefPut
+      summary: Invoke a context function at the context root (PUT)
+      description: |
+        Same as `fnDefGet`, but with a request body. All request headers are
+        forwarded to the handler as `headers`; the request method, path
+        (empty in this case), and body are forwarded as `method`, `path`, and
+        `body`.
+
+        A trailing-slash variant (`PUT /{ctx}/`) is also accepted.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          $ref: "#/components/responses/FnOk"
+        default:
+          $ref: "#/components/responses/Error"
+
+  "/{ctx}/{path}":
+    get:
+      tags: [functions]
+      operationId: fnGet
+      summary: Invoke a context function (GET)
+      description: |
+        Invoke the context's function handler. All request headers are
+        forwarded to the handler as `headers`; the request method and path
+        (the portion after `/{ctx}/`) are forwarded as `method` and `path`.
+        The handler's response status, headers, and body are returned
+        verbatim.
+
+        Note: the server routes *all* HTTP methods here, but this document
+        only describes `GET` and `PUT`, which are the methods used by the
+        official clients.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/FnPath"
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/FnOk"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [functions]
+      operationId: fnPut
+      summary: Invoke a context function (PUT)
+      description: |
+        Same as `fnGet`, but with a request body forwarded to the handler as
+        `body`.
+      parameters:
+        - $ref: "#/components/parameters/Ctx"
+        - $ref: "#/components/parameters/FnPath"
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          $ref: "#/components/responses/FnOk"
+        default:
+          $ref: "#/components/responses/Error"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        VoidMerge API token, sent as `Authorization: Bearer <token>`.
+
+        Sysadmin tokens authorize server-wide operations; ctxadmin tokens
+        authorize operations scoped to a single context.
+
+  parameters:
+    Ctx:
+      name: ctx
+      in: path
+      required: true
+      description: The context identifier.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9._~-]+$"
+
+    AppPathPrefix:
+      name: app_path_prefix
+      in: path
+      required: true
+      description: The app-path prefix to filter object metadata by.
+      schema:
+        type: string
+
+    AppPath:
+      name: app_path
+      in: path
+      required: true
+      description: The app path of the object to fetch.
+      schema:
+        type: string
+
+    ObjPutPath:
+      name: path
+      in: path
+      required: true
+      description: |
+        Catch-all path of the form `{appPath}/{createdSecs}/{expiresSecs}`.
+      schema:
+        type: string
+
+    MsgId:
+      name: msg_id
+      in: path
+      required: true
+      description: The message channel id.
+      schema:
+        type: string
+
+    FnPath:
+      name: path
+      in: path
+      required: true
+      description: |
+        The request path, excluding the context. Forwarded to the context
+        function handler as `path`.
+      schema:
+        type: string
+
+    CreatedGt:
+      name: created-gt
+      in: query
+      required: false
+      description: |
+        Return only objects whose `created_secs` is greater than this value.
+      schema:
+        type: number
+        format: double
+        default: 0
+
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Maximum number of metadata entries to return. Values are clamped to
+        the range 0..=1000 and floored.
+      schema:
+        type: number
+        format: double
+        default: 1000
+
+  responses:
+    Ok:
+      description: Operation succeeded.
+      content:
+        text/plain:
+          schema:
+            type: string
+            example: Ok
+
+    ObjList:
+      description: The object metadata list.
+      content:
+        application/msgpack:
+          schema:
+            $ref: "#/components/schemas/ObjListResponse"
+
+    FnOk:
+      description: |
+        The context function handler's `fnResOk` response. The status code is
+        taken from the handler (default 200) and may be any value; headers and
+        body are forwarded verbatim.
+      content:
+        "*/*":
+          schema:
+            type: string
+            format: binary
+
+    Error:
+      description: |
+        An error occurred. The body is a plain-text description.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    BadRequest:
+      description: Invalid input or invalid data.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    Unauthorized:
+      description: Missing or invalid sysadmin/ctxadmin token.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    NotFound:
+      description: The requested context, object, or resource was not found.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    Conflict:
+      description: The operation conflicted with the current state; retry.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    PayloadTooLarge:
+      description: The request payload exceeded the 10 MiB limit.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    TooManyRequests:
+      description: A quota was exceeded.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    InternalServerError:
+      description: An internal server error occurred.
+      content:
+        text/plain:
+          schema:
+            type: string
+
+  schemas:
+    CtxSetup:
+      type: object
+      description: |
+        Context setup information. Encoded as a MessagePack map keyed by the
+        short wire field names shown here.
+      properties:
+        c:
+          type: string
+          description: The context identifier.
+        d:
+          type: boolean
+          default: false
+          description: |
+            If true, all other properties are ignored and the context is
+            deleted.
+        x:
+          type: array
+          items:
+            type: string
+          description: Context admin tokens.
+        t:
+          type: number
+          format: double
+          default: 10.0
+          description: Timeout, in seconds, for function invocations.
+        h:
+          type: integer
+          default: 33554432
+          minimum: 1048576
+          description: |
+            Maximum heap size, in bytes, for function invocations. Must be at
+            least 1 MiB and less than `u32::MAX` MiB.
+      required:
+        - c
+
+    CtxConfig:
+      type: object
+      description: |
+        Context configuration information. Encoded as a MessagePack map keyed
+        by the short wire field names shown here.
+      properties:
+        c:
+          type: string
+          description: The context identifier.
+        x:
+          type: array
+          items:
+            type: string
+          description: Context admin tokens.
+        l:
+          type: string
+          description: Javascript code for the context.
+        e:
+          description: Arbitrary JSON environment metadata for the context.
+      required:
+        - c
+
+    ObjMeta:
+      type: string
+      description: |
+        An object metadata path of the form
+        `{sysPrefix}/{ctx}/{appPath}/{createdSecs}/{expiresSecs}/{byteLength}`.
+        `sysPrefix` is `c` for application objects.
+      examples:
+        - c/my-ctx/hello/1735689600.0/0/5
+
+    ObjListResponse:
+      type: object
+      properties:
+        metaList:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObjMeta"
+      required:
+        - metaList
+
+    ObjGetResponse:
+      type: object
+      properties:
+        meta:
+          $ref: "#/components/schemas/ObjMeta"
+        data:
+          type: string
+          format: binary
+          description: The raw object bytes (MessagePack `bin`).
+      required:
+        - meta
+        - data
+
+    Message:
+      description: A VoidMerge message delivered over the `msg-listen` WebSocket.
+      oneOf:
+        - $ref: "#/components/schemas/MessageApp"
+        - $ref: "#/components/schemas/MessagePeer"
+
+    MessageApp:
+      type: object
+      description: A message sent by the context application.
+      properties:
+        type:
+          type: string
+          const: app
+        msg:
+          type: string
+          format: binary
+          description: The message payload.
+      required:
+        - type
+        - msg
+
+    MessagePeer:
+      type: object
+      description: A message received from a remote peer client.
+      properties:
+        type:
+          type: string
+          const: peer
+        msgId:
+          type: string
+          description: The `msgId` of the remote peer.
+        msg:
+          type: string
+          format: binary
+          description: The message payload.
+      required:
+        - type
+        - msgId
+        - msg
