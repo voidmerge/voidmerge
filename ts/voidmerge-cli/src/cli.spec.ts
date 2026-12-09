@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { VmNodeTestServer } from "@voidmerge/voidmerge-client/vm-node-test-server";
 
 /// since the test server is spawned via `cargo run` it may take a while
@@ -6,6 +7,11 @@ const TIMEOUT = 60000;
 
 const CLI = new URL("./cli.js", import.meta.url).pathname;
 const OBJ_SIMPLE = "ts/test-integration/dist/bundle-obj-simple.js";
+
+const pkg = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+);
+const VERSION: string = pkg.version;
 
 interface CliResult {
   code: number;
@@ -68,10 +74,10 @@ describe("voidmerge-cli", () => {
     async () => {
       const res = await runCli(["version"]);
       expect(res.code).toEqual(0);
-      expect(res.stdout.toString().trim()).toEqual("vm 0.0.27");
+      expect(res.stdout.toString().trim()).toEqual(`vm ${VERSION}`);
 
       const flag = await runCli(["--version"]);
-      expect(flag.stdout.toString().trim()).toEqual("vm 0.0.27");
+      expect(flag.stdout.toString().trim()).toEqual(`vm ${VERSION}`);
     },
     TIMEOUT,
   );
@@ -82,6 +88,20 @@ describe("voidmerge-cli", () => {
       const res = await runCli(["health"]);
       expect(res.code).not.toEqual(0);
       expect(res.stderr.toString()).toContain("--url");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "rejects invalid numeric options",
+    async () => {
+      const badLimit = await runCli(["obj-list", "--limit", "abc"]);
+      expect(badLimit.code).not.toEqual(0);
+      expect(badLimit.stderr.toString()).toContain("invalid integer");
+
+      const badCreatedGt = await runCli(["obj-list", "--created-gt", "abc"]);
+      expect(badCreatedGt.code).not.toEqual(0);
+      expect(badCreatedGt.stderr.toString()).toContain("invalid number");
     },
     TIMEOUT,
   );

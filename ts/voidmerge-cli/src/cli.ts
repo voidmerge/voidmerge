@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { Command, Option } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import {
   runCtxConfig,
   runCtxSetup,
@@ -15,8 +15,60 @@ const pkg = JSON.parse(
 );
 const VERSION: string = pkg.version;
 
+/**
+ * A floating point CLI value, mirroring the Rust CLI's strict `f64::parse`
+ * (invalid input is an error rather than a silent `NaN`).
+ */
+const F64_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+function argF64(value: string): number {
+  if (!F64_RE.test(value)) {
+    throw new InvalidArgumentError(`invalid number '${value}'`);
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    throw new InvalidArgumentError(`invalid number '${value}'`);
+  }
+  return num;
+}
+
+/**
+ * An unsigned integer CLI value. The Rust CLI parses `--limit` as a `u32` and
+ * `--max-heap-bytes` as a `usize`.
+ */
+function argU32(value: string): number {
+  if (!/^\+?\d+$/.test(value)) {
+    throw new InvalidArgumentError(`invalid integer '${value}'`);
+  }
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 0 || num > 0xffffffff) {
+    throw new InvalidArgumentError(`invalid integer '${value}'`);
+  }
+  return num;
+}
+
+function argU64(value: string): number {
+  if (!/^\+?\d+$/.test(value)) {
+    throw new InvalidArgumentError(`invalid integer '${value}'`);
+  }
+  const num = Number(value);
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new InvalidArgumentError(`invalid integer '${value}'`);
+  }
+  return num;
+}
+
+/**
+ * Accumulate a repeatable, comma-delimited list option, mirroring minimist's
+ * behavior in the Rust CLI (`--ctx-admin a,b --ctx-admin c`).
+ */
+function argList(value: string, previous: string[]): string[] {
+  return [...previous, ...value.split(",")];
+}
+
 const program = new Command();
 
+// NOTE: the Rust CLI prints `voidmerge <ver>` (via `CARGO_PKG_NAME`); this
+// tool intentionally identifies as `vm <ver>`.
 program
   .name("vm")
   .description(
@@ -73,19 +125,28 @@ program
     new Option(
       "--ctx-admin <tokens>",
       "CtxAdmin tokens to setup in the context (env: VM_CTX_ADMIN_TOKENS=, comma delimited)",
-    ).env("VM_CTX_ADMIN_TOKENS"),
+    )
+      .env("VM_CTX_ADMIN_TOKENS")
+      .argParser(argList)
+      .default([]),
   )
   .addOption(
     new Option(
       "--timeout-secs <secs>",
       "Timeout for functions (env: VM_TIMEOUT_SECS=) (def: 10.0)",
-    ).env("VM_TIMEOUT_SECS"),
+    )
+      .env("VM_TIMEOUT_SECS")
+      .argParser(argF64)
+      .default(10.0),
   )
   .addOption(
     new Option(
       "--max-heap-bytes <bytes>",
       "Max memory for functions (env: VM_MAX_HEAP_BYTES=) (def: 33554432)",
-    ).env("VM_MAX_HEAP_BYTES"),
+    )
+      .env("VM_MAX_HEAP_BYTES")
+      .argParser(argU64)
+      .default(33554432),
   )
   .action(async (opts) => {
     await runCtxSetup(opts);
@@ -116,7 +177,10 @@ program
     new Option(
       "--ctx-admin <tokens>",
       "CtxAdmin tokens to setup in the context (env: VM_CTX_ADMIN_TOKENS=, comma delimited)",
-    ).env("VM_CTX_ADMIN_TOKENS"),
+    )
+      .env("VM_CTX_ADMIN_TOKENS")
+      .argParser(argList)
+      .default([]),
   )
   .addOption(
     new Option(
@@ -129,7 +193,7 @@ program
   .addOption(
     new Option(
       "--code-env <path>",
-      "Json string for ctx env metadata (env: VM_ENV=)",
+      "Path to a JSON file for ctx env metadata (env: VM_ENV=)",
     ).env("VM_ENV"),
   )
   .action(async (opts) => {
@@ -161,19 +225,26 @@ program
     new Option(
       "--prefix <prefix>",
       "The appPathPrefix to filter by (env: VM_PREFIX=)",
-    ).env("VM_PREFIX"),
+    )
+      .env("VM_PREFIX")
+      .default(""),
   )
   .addOption(
     new Option(
       "--created-gt <number>",
       "Filter by items with created_secs larger than the supplied number. (env: VM_CREATED_GT=) (def: 0.0)",
-    ).env("VM_CREATED_GT"),
+    )
+      .env("VM_CREATED_GT")
+      .argParser(argF64)
+      .default(0.0),
   )
   .addOption(
     new Option(
       "--limit <number>",
       "Limit response to provided number. (env: VM_LIMIT=) (def: list all items in the store)",
-    ).env("VM_LIMIT"),
+    )
+      .env("VM_LIMIT")
+      .argParser(argU32),
   )
   .action(async (opts) => {
     await runObjList(opts);
@@ -257,8 +328,10 @@ program
   .addOption(
     new Option(
       "--expire <timestamp>",
-      "The expiresSecs to store (env: VM_EXPIRE=)",
-    ).env("VM_EXPIRE"),
+      "The expiresSecs to store (env: VM_EXPIRE=) (def: 0.0)",
+    )
+      .env("VM_EXPIRE")
+      .default("0.0"),
   )
   .action(async (opts) => {
     await runObjPut(opts);

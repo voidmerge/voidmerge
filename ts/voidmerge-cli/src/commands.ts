@@ -11,13 +11,27 @@ import {
 
 /**
  * Split a comma-delimited option/environment value into a list, mirroring the
- * Rust CLI's `def_split_env` helper.
+ * Rust CLI's `def_split_env` helper. Already-split lists (from a repeatable
+ * option) are passed through unchanged.
  */
-export function splitList(value: string | undefined): string[] {
+export function splitList(value: string | string[] | undefined): string[] {
   if (!value) {
     return [];
   }
+  if (Array.isArray(value)) {
+    return value;
+  }
   return value.split(",");
+}
+
+/**
+ * Coerce an option value to a number, falling back to `def` when unset.
+ */
+function num(value: string | number | undefined, def: number): number {
+  if (value === undefined) {
+    return def;
+  }
+  return typeof value === "number" ? value : Number(value);
 }
 
 /**
@@ -61,9 +75,9 @@ export async function runCtxSetup(opts: {
   token: string;
   context: string;
   delete?: boolean;
-  ctxAdmin?: string;
-  timeoutSecs?: string;
-  maxHeapBytes?: string;
+  ctxAdmin?: string | string[];
+  timeoutSecs?: string | number;
+  maxHeapBytes?: string | number;
 }): Promise<void> {
   await ctxSetup({
     url: opts.url,
@@ -71,8 +85,8 @@ export async function runCtxSetup(opts: {
     ctx: opts.context,
     delete: Boolean(opts.delete),
     ctxAdmin: splitList(opts.ctxAdmin),
-    timeoutSecs: parseFloat(opts.timeoutSecs ?? "10.0"),
-    maxHeapBytes: parseInt(opts.maxHeapBytes ?? "33554432", 10),
+    timeoutSecs: num(opts.timeoutSecs, 10.0),
+    maxHeapBytes: num(opts.maxHeapBytes, 33554432),
   });
 }
 
@@ -83,7 +97,7 @@ export async function runCtxConfig(opts: {
   url: string;
   token: string;
   context: string;
-  ctxAdmin?: string;
+  ctxAdmin?: string | string[];
   codeFile: string;
   codeEnv?: string;
 }): Promise<void> {
@@ -110,20 +124,24 @@ export async function runCtxConfig(opts: {
  * The server clamps `limit` to `0..=1000`, so listing more than 1000 entries
  * requires paging. `created-gt` is advanced to the largest `created_secs` seen
  * so far. When no limit is supplied, all entries are listed.
+ *
+ * Note: `limit` is "up to N matching items" rather than "up to N rows
+ * fetched", since any row returned by the server has already matched the
+ * prefix/created-gt filter.
  */
 export async function runObjList(opts: {
   url: string;
   token: string;
   context: string;
   prefix?: string;
-  createdGt?: string;
-  limit?: string;
+  createdGt?: string | number;
+  limit?: string | number;
 }): Promise<void> {
-  let createdGt = parseFloat(opts.createdGt ?? "0.0");
+  let createdGt = num(opts.createdGt, 0.0);
   let remaining =
-    opts.limit !== undefined
-      ? Math.max(0, Math.floor(parseFloat(opts.limit)))
-      : Infinity;
+    opts.limit === undefined
+      ? Infinity
+      : Math.max(0, Math.floor(num(opts.limit, 0)));
   let count = 0;
 
   while (remaining > 0) {

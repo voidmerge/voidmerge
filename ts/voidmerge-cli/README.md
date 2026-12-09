@@ -2,9 +2,9 @@
 
 The VoidMerge command line tool (`vm`).
 
-This is a private package: it is published alongside the repository release
-artifacts but is not intended for direct consumption as a library. It is a
-TypeScript reimplementation of the Rust `vm` binary, built on
+This is a private workspace package: it is not published to npm and is not
+intended for direct consumption as a library. It is a TypeScript
+reimplementation of the Rust `vm` binary, built on
 [`@voidmerge/voidmerge-client`](https://www.npmjs.com/package/@voidmerge/voidmerge-client)
 and `@voidmerge/voidmerge-types`.
 
