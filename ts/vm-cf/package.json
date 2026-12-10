@@ -1,0 +1,20 @@
+{
+  "name": "@voidmerge/vm-cf",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "clean": "rimraf .wrangler/state/v3/d1",
+    "dev": "yes | wrangler d1 migrations apply db-ctx --local && wrangler dev",
+    "test": "vitest run",
+    "cf-typegen": "wrangler types"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.4.3",
+    "@types/node": "^26.6.11",
+    "prettier": "^3.10.2",
+    "rimraf": "^6.1.4",
+    "typescript": "^5.5.2",
+    "vitest": "~5.0.3",
+    "wrangler": "^4.172.0"
+  }
+}

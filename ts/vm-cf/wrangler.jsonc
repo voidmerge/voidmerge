@@ -1,0 +1,35 @@
+/**
+ * For more details on how to configure Wrangler, refer to:
+ * https://developers.cloudflare.com/workers/wrangler/configuration/
+ */
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vm-cf",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-07",
+  "observability": {
+    "enabled": true,
+  },
+  "upload_source_maps": true,
+  "worker_loaders": [
+    {
+      "binding": "LOADER",
+    },
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB_CTX",
+      "database_name": "db-ctx",
+      "database_id": "8192h1eo9u384i3md12mi3c56t3-c8-8",
+    },
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "MSG", "class_name": "Msg" }],
+  },
+  "exports": {
+    "Msg": {
+      "type": "durable-object",
+      "storage": "sqlite",
+    },
+  },
+}
