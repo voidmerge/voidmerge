@@ -239,13 +239,14 @@ describe("MsgListener heartbeat", () => {
   /** Open a listener against a fresh fake WebSocket. */
   async function connectListener(
     pingIntervalMs?: number,
+    handler: (input: { err?: Error; msg?: VM.Message }) => void = () => {},
   ): Promise<VM.MsgListener> {
     FakeWebSocket.instances = [];
     const promise = VM.MsgListener.connect({
       url: "http://127.0.0.1:1",
       ctx: "test",
       msgId: "id",
-      handler: () => {},
+      handler,
       pingIntervalMs,
     });
     FakeWebSocket.instances[0].open();
@@ -286,5 +287,20 @@ describe("MsgListener heartbeat", () => {
 
     jest.advanceTimersByTime(3_500);
     expect(FakeWebSocket.instances[0].sent).toEqual([]);
+  });
+
+  it("ignores pong text frames without calling the handler", async () => {
+    const calls: unknown[] = [];
+    const listener = await connectListener(1_000, (input) => {
+      calls.push(input);
+    });
+
+    const fake = FakeWebSocket.instances[0];
+    const onmessage = fake.onmessage as ((evt: any) => void) | null;
+    onmessage?.({ data: "pong" });
+
+    expect(calls).toEqual([]);
+
+    await listener.close();
   });
 });

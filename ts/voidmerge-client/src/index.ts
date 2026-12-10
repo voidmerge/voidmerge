@@ -375,6 +375,14 @@ export class MsgListener {
           return;
         }
 
+        // Text frames are not application messages. In particular, the
+        // server's automatic `"pong"` reply to our `"ping"` heartbeat is
+        // consumed here and deliberately dropped; liveness is tracked
+        // server-side, so the client has nothing to do with it.
+        if (typeof evt.data === "string") {
+          return;
+        }
+
         let buffer: Uint8Array = new Uint8Array(0);
 
         if (evt.data instanceof Uint8Array) {
