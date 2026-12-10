@@ -27,7 +27,7 @@
   "scripts": {
     "build:prebundle:todo-leader": "esbuild --bundle ts/demo/todo-leader/src/todo-client.ts --minify --outfile=ts/demo/todo-leader/dist/bundle-todo-client.js",
     "build:prebundle": "npm run build:prebundle:todo-leader",
-    "build:pretsc": "tsc -p ./ts/voidmerge-code/tsconfig.json && tsc -p ./ts/voidmerge-client/tsconfig.json",
+    "build:pretsc": "tsc -p ./ts/voidmerge-types/tsconfig.json && tsc -p ./ts/voidmerge-code/tsconfig.json && tsc -p ./ts/voidmerge-client/tsconfig.json",
     "build:tsc": "tsc --build",
     "build:bundle:test-integration": "esbuild --bundle ts/test-integration/src/obj-simple.ts --sourcemap --outfile=ts/test-integration/dist/bundle-obj-simple.js && esbuild --bundle ts/test-integration/src/msg-simple.ts --sourcemap --outfile=ts/test-integration/dist/bundle-msg-simple.js && esbuild --bundle ts/test-integration/src/cron-simple.ts --sourcemap --outfile=ts/test-integration/dist/bundle-cron-simple.js",
     "build:bundle:todo-leader": "esbuild --bundle ts/demo/todo-leader/src/todo-code.ts --minify --sourcemap --outfile=ts/demo/todo-leader/dist/bundle-todo-code.js",
