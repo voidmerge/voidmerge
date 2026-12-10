@@ -2,25 +2,29 @@
   "name": "@voidmerge/vm-cf",
   "version": "0.0.0",
   "private": true,
+  "type": "module",
   "scripts": {
-    "clean": "rimraf .wrangler/state/v3/d1",
-    "dev": "yes | wrangler d1 migrations apply db-ctx --local && wrangler dev",
+    "clean": "rimraf .cloudflare/state/v3/d1",
+    "dev": "yes | cf d1 migrations apply b50dbcfc-edb6-4558-9649-d5decbb5c76a --local && cf dev",
     "build:types": "tsc -p ../voidmerge-types/tsconfig.json",
     "pretest": "npm run build:types",
     "test": "vitest run",
-    "cf-typegen": "wrangler types"
+    "typecheck": "cf workers types && tsc -p tsconfig.json",
+    "cf-typegen": "cf workers types"
   },
   "dependencies": {
     "@voidmerge/voidmerge-types": "^0.0.27",
     "hono": "^4.9.0"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.4.3",
+    "@cloudflare/vite-plugin": "^2.0.2",
+    "@cloudflare/vitest-plugin": "^1.11.2",
     "@types/node": "^26.6.11",
+    "cf": "^1.1.0",
     "prettier": "^3.10.2",
     "rimraf": "^6.1.4",
     "typescript": "^5.5.2",
-    "vitest": "~5.0.3",
-    "wrangler": "^4.172.0"
+    "vite": "^8.4.2",
+    "vitest": "~5.0.3"
   }
 }

@@ -2,7 +2,7 @@ import { createApp } from "./app.js";
 
 /**
  * Re-export the stub message Durable Object so the `MSG` binding declared in
- * `wrangler.jsonc` resolves to a class on the main module.
+ * `cloudflare.config.ts` resolves to a class on the main module.
  */
 export { Msg } from "./handlers/messaging.js";
 
