@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { VmNodeTestServer } from "@voidmerge/voidmerge-client/vm-node-test-server";
 
 /// since the test server is spawned via `cargo run` it may take a while
 const TIMEOUT = 60000;
 
-const CLI = new URL("./cli.js", import.meta.url).pathname;
+const CLI = fileURLToPath(new URL("./cli.js", import.meta.url));
 const OBJ_SIMPLE = "ts/test-integration/dist/bundle-obj-simple.js";
 
 const pkg = JSON.parse(
