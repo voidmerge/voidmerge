@@ -61,16 +61,18 @@ function bytes(s: string): Uint8Array {
   return new TextEncoder().encode(s);
 }
 
+const empty = new Uint8Array(0);
+
 /** Read the index row for a meta's identity. */
 async function rowFor(
   m: ObjMeta,
-): Promise<{ meta: string; r2_key: string } | null> {
+): Promise<{ meta: string; r2_key: string | null } | null> {
   const { sysPrefix, ctx, appPath } = parseObjMeta(m);
   return env.DB_CTX.prepare(
     "SELECT meta, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
   )
     .bind(sysPrefix, ctx, appPath)
-    .first<{ meta: string; r2_key: string }>();
+    .first<{ meta: string; r2_key: string | null }>();
 }
 
 /** Insert an index row directly (to seed pre-existing/expired state). */
@@ -153,25 +155,44 @@ describe("objPut / objGet", () => {
     expect(await r2Keys()).toEqual([]);
   });
 
+  it("throws when byte_length does not match the payload", async () => {
+    const data = bytes("hello");
+    await expect(
+      objPut(store, meta("bob", 1, 0, data.length + 1), data),
+    ).rejects.toThrow(/byte_length/);
+  });
+
+  it("stores an empty payload without a blob or r2 key", async () => {
+    const m = meta("empty", 1, 0, 0);
+    await objPut(store, m, empty);
+
+    const row = await rowFor(m);
+    expect(row).not.toBeNull();
+    expect(row!.r2_key).toBeNull();
+    expect(await r2Keys()).toEqual([]);
+
+    const got = await objGet(store, m);
+    expect(got.meta).toBe(m);
+    expect(got.data).toEqual(empty);
+  });
+
   it("rejects an empty app path", async () => {
-    await expect(objPut(store, meta("", 1), bytes("x"))).rejects.toThrow(
-      /appPath/,
-    );
+    await expect(objPut(store, meta("", 1), empty)).rejects.toThrow(/appPath/);
   });
 });
 
 describe("objList", () => {
   it("orders by created seconds ascending and filters by prefix", async () => {
-    await objPut(store, meta("a", 10), bytes("a"));
-    await objPut(store, meta("b", 20), bytes("b"));
-    await objPut(store, meta("z", 5), bytes("z"));
+    await objPut(store, meta("a", 10), empty);
+    await objPut(store, meta("b", 20), empty);
+    await objPut(store, meta("z", 5), empty);
 
     const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 1000);
     expect(list).toEqual([meta("z", 5), meta("a", 10), meta("b", 20)]);
   });
 
   it("excludes items outside the prefix", async () => {
-    await objPut(store, meta("a", 10), bytes("a"));
+    await objPut(store, meta("a", 10), empty);
     const other = formatObjMeta({
       sysPrefix: "c",
       ctx: "BBBB",
@@ -187,17 +208,17 @@ describe("objList", () => {
   });
 
   it("filters with a strict created_gt", async () => {
-    await objPut(store, meta("a", 10), bytes("a"));
-    await objPut(store, meta("b", 20), bytes("b"));
+    await objPut(store, meta("a", 10), empty);
+    await objPut(store, meta("b", 20), empty);
 
     expect(await objList(store, "c/AAAA/", 10, 1000)).toEqual([meta("b", 20)]);
   });
 
   it("returns every item sharing the limit-boundary created time", async () => {
-    await objPut(store, meta("a", 5), bytes("a"));
-    await objPut(store, meta("b", 5), bytes("b"));
-    await objPut(store, meta("c", 5), bytes("c"));
-    await objPut(store, meta("d", 10), bytes("d"));
+    await objPut(store, meta("a", 5), empty);
+    await objPut(store, meta("b", 5), empty);
+    await objPut(store, meta("c", 5), empty);
+    await objPut(store, meta("d", 10), empty);
 
     const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 2);
     expect(list.slice().sort()).toEqual(
@@ -207,7 +228,7 @@ describe("objList", () => {
   });
 
   it("returns nothing for a non-positive limit", async () => {
-    await objPut(store, meta("a", 10), bytes("a"));
+    await objPut(store, meta("a", 10), empty);
     expect(await objList(store, "c/AAAA/", -Number.MAX_VALUE, 0)).toEqual([]);
   });
 });
@@ -228,7 +249,7 @@ describe("objPut replacement rules", () => {
     const row = await rowFor(newMeta);
     expect(row?.meta).toBe(newMeta);
     expect(row?.r2_key).toBe(await objKey(newMeta, newData));
-    expect(await env.R2_OBJ.get(oldRow!.r2_key)).toBeNull();
+    expect(await env.R2_OBJ.get(oldRow!.r2_key!)).toBeNull();
   });
 
   it("an older created loses and its blob is deleted", async () => {
@@ -243,7 +264,7 @@ describe("objPut replacement rules", () => {
     const row = await rowFor(newMeta);
     expect(row?.meta).toBe(newMeta);
     expect(row?.r2_key).toBe(await objKey(newMeta, newData));
-    expect(await r2Keys()).toEqual([row!.r2_key]);
+    expect(await r2Keys()).toEqual([row!.r2_key!]);
   });
 
   it("an equal created keeps the incumbent", async () => {
@@ -258,7 +279,7 @@ describe("objPut replacement rules", () => {
     const row = await rowFor(firstMeta);
     expect(row?.meta).toBe(firstMeta);
     expect(row?.r2_key).toBe(await objKey(firstMeta, firstData));
-    expect(await r2Keys()).toEqual([row!.r2_key]);
+    expect(await r2Keys()).toEqual([row!.r2_key!]);
   });
 
   it("replaces an expired incumbent even with an older created", async () => {
@@ -272,6 +293,25 @@ describe("objPut replacement rules", () => {
     const row = await rowFor(freshMeta);
     expect(row?.meta).toBe(freshMeta);
     expect(row?.r2_key).toBe(await objKey(freshMeta, data));
+  });
+
+  it("handles transitions between empty and non-empty payloads", async () => {
+    const emptyMeta = meta("bob", 10, 0, 0);
+    await objPut(store, emptyMeta, empty);
+    expect((await rowFor(emptyMeta))!.r2_key).toBeNull();
+    expect(await r2Keys()).toEqual([]);
+
+    const data = bytes("hi");
+    const realMeta = meta("bob", 20, 0, data.length);
+    await objPut(store, realMeta, data);
+    const realRow = await rowFor(realMeta);
+    expect(realRow!.r2_key).toBe(await objKey(realMeta, data));
+    expect(await r2Keys()).toEqual([realRow!.r2_key!]);
+
+    const backMeta = meta("bob", 30, 0, 0);
+    await objPut(store, backMeta, empty);
+    expect((await rowFor(backMeta))!.r2_key).toBeNull();
+    expect(await r2Keys()).toEqual([]);
   });
 });
 
@@ -302,7 +342,7 @@ describe("objPrune", () => {
 
     expect(await rowFor(liveMeta)).not.toBeNull();
     expect(await rowFor(expiredMeta)).toBeNull();
-    expect(await r2Keys()).toEqual([(await rowFor(liveMeta))!.r2_key]);
+    expect(await r2Keys()).toEqual([(await rowFor(liveMeta))!.r2_key!]);
   });
 });
 
@@ -327,7 +367,7 @@ describe("objMeter", () => {
       appPath: "setup",
       createdSecs: 10,
       expiresSecs: 0,
-      byteLength: 100,
+      byteLength: 1,
     });
     await objPut(store, sys, bytes("x"));
 

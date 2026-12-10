@@ -6,7 +6,7 @@
 -- Identity is (sys_prefix, ctx, app_path) -- MemIndex's `Pfx`. `created` is the
 -- ordering key (OrderMap's f64 seconds). `meta` is the full ObjMeta string kept
 -- verbatim (it may have fewer than the six components ObjMeta::new produces).
--- `r2_key` points at the payload blob.
+-- `r2_key` points at the payload blob, or is NULL for an empty payload.
 CREATE TABLE obj (
   sys_prefix  TEXT    NOT NULL,
   ctx         TEXT    NOT NULL,
@@ -15,7 +15,7 @@ CREATE TABLE obj (
   expires     REAL    NOT NULL DEFAULT 0,
   byte_length INTEGER NOT NULL DEFAULT 0,
   meta        TEXT    NOT NULL,
-  r2_key      TEXT    NOT NULL,
+  r2_key      TEXT,
   PRIMARY KEY (sys_prefix, ctx, app_path)
 ) WITHOUT ROWID;
 

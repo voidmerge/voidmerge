@@ -16,7 +16,8 @@ export interface ObjStore {
  */
 interface ObjRow {
   meta: ObjMeta;
-  r2_key: string;
+  byte_length: number;
+  r2_key: string | null;
 }
 
 let lastNow = 0;
@@ -78,13 +79,23 @@ export async function objPut(
     throw badRequest("appPath cannot be empty");
   }
 
+  if (byteLength !== data.length) {
+    throw badRequest(
+      `byte_length mismatch: meta says ${byteLength}, data is ${data.length}`,
+    );
+  }
+
   const now = nowSecs();
   if (expiresSecs > 0 && expiresSecs < now) {
     return;
   }
 
-  const key = await objKey(meta, data);
-  await store.bucket.put(key, data);
+  // Empty payloads are not written to R2; their `r2_key` stays NULL.
+  let key: string | null = null;
+  if (byteLength > 0) {
+    key = await objKey(meta, data);
+    await store.bucket.put(key, data);
+  }
 
   const [old, upsert] = await store.db.batch<Record<string, unknown>>([
     store.db
@@ -120,14 +131,14 @@ export async function objPut(
       ),
   ]);
 
-  const oldKey = old.results[0]?.r2_key as string | undefined;
+  const oldKey = (old.results[0]?.r2_key as string | null | undefined) ?? null;
   const won = upsert.results.length > 0;
 
   if (won) {
-    if (oldKey && oldKey !== key) {
+    if (oldKey !== null && oldKey !== key) {
       await store.bucket.delete(oldKey);
     }
-  } else if (key !== oldKey) {
+  } else if (key !== null && key !== oldKey) {
     await store.bucket.delete(key);
   }
 }
@@ -146,13 +157,17 @@ export async function objGet(
 
   const row = await store.db
     .prepare(
-      "SELECT meta, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+      "SELECT meta, byte_length, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
     )
     .bind(sysPrefix, ctx, appPath)
     .first<ObjRow>();
 
   if (!row) {
     throw notFound(`Could not locate meta: ${meta}`);
+  }
+
+  if (row.byte_length === 0 || row.r2_key === null) {
+    return { meta: row.meta, data: new Uint8Array(0) };
   }
 
   const obj = await store.bucket.get(row.r2_key);
@@ -176,9 +191,11 @@ export async function objRm(store: ObjStore, meta: ObjMeta): Promise<void> {
       "DELETE FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ? RETURNING r2_key",
     )
     .bind(sysPrefix, ctx, appPath)
-    .all<{ r2_key: string }>();
+    .all<{ r2_key: string | null }>();
 
-  const keys = res.results.map((r) => r.r2_key).filter((k) => k.length > 0);
+  const keys = res.results
+    .map((r) => r.r2_key)
+    .filter((k): k is string => k !== null && k.length > 0);
   if (keys.length > 0) {
     await store.bucket.delete(keys);
   }
@@ -244,9 +261,11 @@ export async function objPrune(
       "DELETE FROM obj WHERE expires > 0 AND expires <= ? RETURNING r2_key",
     )
     .bind(now)
-    .all<{ r2_key: string }>();
+    .all<{ r2_key: string | null }>();
 
-  const keys = res.results.map((r) => r.r2_key);
+  const keys = res.results
+    .map((r) => r.r2_key)
+    .filter((k): k is string => k !== null);
   if (keys.length > 0) {
     await store.bucket.delete(keys);
   }
