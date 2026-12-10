@@ -19,6 +19,7 @@ export default defineConfig({
       }),
       LOADER: bindings.workerLoader(),
       MSG: bindings.durableObject({ worker: "vm-cf", exportName: "Msg" }),
+      R2_OBJ: bindings.r2({ name: "vm-obj" }),
     },
   },
 });

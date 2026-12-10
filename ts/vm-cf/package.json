@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "clean": "rimraf .cloudflare/state/v3/d1",
+    "clean": "rimraf .cloudflare/state/v3/d1 .cloudflare/state/v3/r2",
     "dev": "yes | cf d1 migrations apply b50dbcfc-edb6-4558-9649-d5decbb5c76a --local && cf dev",
     "build:types": "tsc -p ../voidmerge-types/tsconfig.json",
     "pretest": "npm run build:types",

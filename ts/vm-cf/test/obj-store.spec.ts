@@ -1,0 +1,358 @@
+import { env } from "cloudflare:workers";
+import {
+  formatObjMeta,
+  parseObjMeta,
+  type ObjMeta,
+} from "@voidmerge/voidmerge-types";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  objGet,
+  objKey,
+  objList,
+  objMeter,
+  objPrune,
+  objPut,
+  objRm,
+  type ObjStore,
+} from "../src/obj-store.js";
+
+const CTX = "AAAA";
+
+const store: ObjStore = { db: env.DB_CTX, bucket: env.R2_OBJ };
+
+/** Delete every key in the R2 bucket. */
+async function clearBucket(): Promise<void> {
+  let cursor: string | undefined;
+  do {
+    const res = await env.R2_OBJ.list({ cursor, limit: 1000 });
+    const keys = res.objects.map((o) => o.key);
+    if (keys.length > 0) {
+      await env.R2_OBJ.delete(keys);
+    }
+    cursor = res.truncated ? res.cursor : undefined;
+  } while (cursor);
+}
+
+// Storage is shared across the tests in this file, so start each test from a
+// clean slate (the migrated schema persists).
+beforeEach(async () => {
+  await env.DB_CTX.prepare("DELETE FROM obj").run();
+  await clearBucket();
+});
+
+/** Build a context (`c`) object meta path. */
+function meta(
+  appPath: string,
+  createdSecs: number,
+  expiresSecs = 0,
+  byteLength = 0,
+): ObjMeta {
+  return formatObjMeta({
+    sysPrefix: "c",
+    ctx: CTX,
+    appPath,
+    createdSecs,
+    expiresSecs,
+    byteLength,
+  });
+}
+
+function bytes(s: string): Uint8Array {
+  return new TextEncoder().encode(s);
+}
+
+/** Read the index row for a meta's identity. */
+async function rowFor(
+  m: ObjMeta,
+): Promise<{ meta: string; r2_key: string } | null> {
+  const { sysPrefix, ctx, appPath } = parseObjMeta(m);
+  return env.DB_CTX.prepare(
+    "SELECT meta, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+  )
+    .bind(sysPrefix, ctx, appPath)
+    .first<{ meta: string; r2_key: string }>();
+}
+
+/** Insert an index row directly (to seed pre-existing/expired state). */
+async function seedRow(m: ObjMeta, r2Key: string): Promise<void> {
+  const { sysPrefix, ctx, appPath, createdSecs, expiresSecs, byteLength } =
+    parseObjMeta(m);
+  await env.DB_CTX.prepare(
+    `INSERT INTO obj
+       (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      sysPrefix,
+      ctx,
+      appPath,
+      createdSecs,
+      expiresSecs,
+      byteLength,
+      m,
+      r2Key,
+    )
+    .run();
+}
+
+/** Every key currently in the R2 bucket, sorted. */
+async function r2Keys(): Promise<string[]> {
+  const out: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const res = await env.R2_OBJ.list({ cursor, limit: 1000 });
+    for (const o of res.objects) {
+      out.push(o.key);
+    }
+    cursor = res.truncated ? res.cursor : undefined;
+  } while (cursor);
+  return out.sort();
+}
+
+describe("schema", () => {
+  it("has the obj table from the applied migration", async () => {
+    const row = await env.DB_CTX.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'obj'",
+    ).first<{ name: string }>();
+    expect(row?.name).toBe("obj");
+  });
+});
+
+describe("objPut / objGet", () => {
+  it("round-trips data and stores the meta verbatim", async () => {
+    const data = bytes("hello");
+    const m = meta("bob", 1, 0, data.length);
+
+    await objPut(store, m, data);
+
+    const got = await objGet(store, m);
+    expect(got.meta).toBe(m);
+    expect(got.data).toEqual(data);
+  });
+
+  it("throws not-found for an unknown path", async () => {
+    await expect(objGet(store, meta("nope", 1))).rejects.toThrow(
+      /Could not locate/,
+    );
+  });
+
+  it("returns the stored meta even when queried with a different created value", async () => {
+    const data = bytes("hello");
+    const stored = meta("bob", 100, 0, data.length);
+    await objPut(store, stored, data);
+
+    const got = await objGet(store, meta("bob", 0));
+    expect(got.meta).toBe(stored);
+  });
+
+  it("drops an already-expired incoming meta", async () => {
+    const data = bytes("expired");
+    await objPut(store, meta("bob", 1, 1, data.length), data);
+
+    expect(await rowFor(meta("bob", 1))).toBeNull();
+    expect(await r2Keys()).toEqual([]);
+  });
+
+  it("rejects an empty app path", async () => {
+    await expect(objPut(store, meta("", 1), bytes("x"))).rejects.toThrow(
+      /appPath/,
+    );
+  });
+});
+
+describe("objList", () => {
+  it("orders by created seconds ascending and filters by prefix", async () => {
+    await objPut(store, meta("a", 10), bytes("a"));
+    await objPut(store, meta("b", 20), bytes("b"));
+    await objPut(store, meta("z", 5), bytes("z"));
+
+    const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 1000);
+    expect(list).toEqual([meta("z", 5), meta("a", 10), meta("b", 20)]);
+  });
+
+  it("excludes items outside the prefix", async () => {
+    await objPut(store, meta("a", 10), bytes("a"));
+    const other = formatObjMeta({
+      sysPrefix: "c",
+      ctx: "BBBB",
+      appPath: "a",
+      createdSecs: 10,
+      expiresSecs: 0,
+      byteLength: 1,
+    });
+    await objPut(store, other, bytes("a"));
+
+    const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 1000);
+    expect(list).toEqual([meta("a", 10)]);
+  });
+
+  it("filters with a strict created_gt", async () => {
+    await objPut(store, meta("a", 10), bytes("a"));
+    await objPut(store, meta("b", 20), bytes("b"));
+
+    expect(await objList(store, "c/AAAA/", 10, 1000)).toEqual([meta("b", 20)]);
+  });
+
+  it("returns every item sharing the limit-boundary created time", async () => {
+    await objPut(store, meta("a", 5), bytes("a"));
+    await objPut(store, meta("b", 5), bytes("b"));
+    await objPut(store, meta("c", 5), bytes("c"));
+    await objPut(store, meta("d", 10), bytes("d"));
+
+    const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 2);
+    expect(list.slice().sort()).toEqual(
+      [meta("a", 5), meta("b", 5), meta("c", 5)].sort(),
+    );
+    expect(list).toHaveLength(3);
+  });
+
+  it("returns nothing for a non-positive limit", async () => {
+    await objPut(store, meta("a", 10), bytes("a"));
+    expect(await objList(store, "c/AAAA/", -Number.MAX_VALUE, 0)).toEqual([]);
+  });
+});
+
+describe("objPut replacement rules", () => {
+  it("a newer created replaces the incumbent and deletes its blob", async () => {
+    const oldData = bytes("old");
+    const newData = bytes("new");
+    const oldMeta = meta("bob", 10, 0, oldData.length);
+    const newMeta = meta("bob", 20, 0, newData.length);
+
+    await objPut(store, oldMeta, oldData);
+    const oldRow = await rowFor(oldMeta);
+    expect(oldRow).not.toBeNull();
+
+    await objPut(store, newMeta, newData);
+
+    const row = await rowFor(newMeta);
+    expect(row?.meta).toBe(newMeta);
+    expect(row?.r2_key).toBe(await objKey(newMeta, newData));
+    expect(await env.R2_OBJ.get(oldRow!.r2_key)).toBeNull();
+  });
+
+  it("an older created loses and its blob is deleted", async () => {
+    const newData = bytes("new");
+    const oldData = bytes("old");
+    const newMeta = meta("bob", 20, 0, newData.length);
+    const oldMeta = meta("bob", 10, 0, oldData.length);
+
+    await objPut(store, newMeta, newData);
+    await objPut(store, oldMeta, oldData);
+
+    const row = await rowFor(newMeta);
+    expect(row?.meta).toBe(newMeta);
+    expect(row?.r2_key).toBe(await objKey(newMeta, newData));
+    expect(await r2Keys()).toEqual([row!.r2_key]);
+  });
+
+  it("an equal created keeps the incumbent", async () => {
+    const firstData = bytes("first");
+    const secondData = bytes("second");
+    const firstMeta = meta("bob", 10, 0, firstData.length);
+    const secondMeta = meta("bob", 10, 0, secondData.length);
+
+    await objPut(store, firstMeta, firstData);
+    await objPut(store, secondMeta, secondData);
+
+    const row = await rowFor(firstMeta);
+    expect(row?.meta).toBe(firstMeta);
+    expect(row?.r2_key).toBe(await objKey(firstMeta, firstData));
+    expect(await r2Keys()).toEqual([row!.r2_key]);
+  });
+
+  it("replaces an expired incumbent even with an older created", async () => {
+    const staleMeta = meta("bob", 30, 1);
+    await seedRow(staleMeta, "obj/stale");
+
+    const data = bytes("fresh");
+    const freshMeta = meta("bob", 10, 0, data.length);
+    await objPut(store, freshMeta, data);
+
+    const row = await rowFor(freshMeta);
+    expect(row?.meta).toBe(freshMeta);
+    expect(row?.r2_key).toBe(await objKey(freshMeta, data));
+  });
+});
+
+describe("objRm", () => {
+  it("removes the row and its blob, and is idempotent", async () => {
+    const data = bytes("bye");
+    const m = meta("bob", 10, 0, data.length);
+    await objPut(store, m, data);
+
+    await objRm(store, m);
+    expect(await rowFor(m)).toBeNull();
+    expect(await r2Keys()).toEqual([]);
+
+    await objRm(store, m); // missing is not an error
+  });
+});
+
+describe("objPrune", () => {
+  it("removes expired rows and keeps live ones", async () => {
+    const liveData = bytes("live");
+    const liveMeta = meta("live", 10, 0, liveData.length);
+    await objPut(store, liveMeta, liveData);
+
+    const expiredMeta = meta("dead", 5, 1);
+    await seedRow(expiredMeta, "obj/stale");
+
+    await objPrune(store);
+
+    expect(await rowFor(liveMeta)).not.toBeNull();
+    expect(await rowFor(expiredMeta)).toBeNull();
+    expect(await r2Keys()).toEqual([(await rowFor(liveMeta))!.r2_key]);
+  });
+});
+
+describe("objMeter", () => {
+  it("sums byte_length per ctx for sys_prefix 'c' only", async () => {
+    await objPut(store, meta("a", 10, 0, 3), bytes("abc"));
+    await objPut(store, meta("b", 10, 0, 5), bytes("abcde"));
+
+    const otherCtx = formatObjMeta({
+      sysPrefix: "c",
+      ctx: "BBBB",
+      appPath: "a",
+      createdSecs: 10,
+      expiresSecs: 0,
+      byteLength: 7,
+    });
+    await objPut(store, otherCtx, bytes("abcdefg"));
+
+    const sys = formatObjMeta({
+      sysPrefix: "s",
+      ctx: "s",
+      appPath: "setup",
+      createdSecs: 10,
+      expiresSecs: 0,
+      byteLength: 100,
+    });
+    await objPut(store, sys, bytes("x"));
+
+    expect(await objMeter(store)).toEqual({ AAAA: 8, BBBB: 7 });
+  });
+});
+
+describe("objKey", () => {
+  it("is deterministic and content-addressed", async () => {
+    const m = meta("bob", 10, 0, 5);
+    expect(await objKey(m, bytes("hello"))).toBe(
+      await objKey(m, bytes("hello")),
+    );
+    expect(await objKey(m, bytes("hello"))).not.toBe(
+      await objKey(m, bytes("other")),
+    );
+  });
+
+  it("reuses a single blob for an identical repeated put", async () => {
+    const data = bytes("hello");
+    const m = meta("bob", 10, 0, data.length);
+
+    await objPut(store, m, data);
+    await objPut(store, m, data);
+
+    expect(await r2Keys()).toHaveLength(1);
+  });
+});

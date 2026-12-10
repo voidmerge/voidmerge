@@ -1,0 +1,274 @@
+import { parseObjMeta, type ObjMeta } from "@voidmerge/voidmerge-types";
+import { badRequest, notFound } from "./errors.js";
+
+/**
+ * The bindings backing an object store.
+ */
+export interface ObjStore {
+  /** D1 database holding the object index (mirrors `MemIndex`). */
+  db: D1Database;
+  /** R2 bucket holding content-addressed payload bytes. */
+  bucket: R2Bucket;
+}
+
+/**
+ * A row of the `obj` index table.
+ */
+interface ObjRow {
+  meta: ObjMeta;
+  r2_key: string;
+}
+
+let lastNow = 0;
+
+/**
+ * Current system time as f64 seconds.
+ *
+ * Mirrors `safe_now` (`rs/voidmerge/src/lib.rs`): the returned value is
+ * strictly increasing, even when called repeatedly in a tight loop, so
+ * `created_secs` values never collide.
+ */
+export function nowSecs(): number {
+  const n = Date.now() / 1000;
+  lastNow = n <= lastNow ? lastNow + 0.000001 : n;
+  return lastNow;
+}
+
+function base64UrlNoPad(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) {
+    bin += String.fromCharCode(b);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * Compute the content-addressed R2 key for an object.
+ *
+ * Mirrors the file store's hashing (`rs/voidmerge/src/obj/obj_file.rs`):
+ * `base64url(sha256(meta_bytes ‖ data_bytes))`, prefixed with `obj/`. Because
+ * the meta string is part of the input, distinct identities always map to
+ * distinct keys, so a losing `put` never clobbers the winner's blob.
+ */
+export async function objKey(meta: ObjMeta, data: Uint8Array): Promise<string> {
+  const metaBytes = new TextEncoder().encode(meta);
+  const buf = new Uint8Array(metaBytes.length + data.length);
+  buf.set(metaBytes, 0);
+  buf.set(data, metaBytes.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  return `obj/${base64UrlNoPad(digest)}`;
+}
+
+/**
+ * Put an object into the store.
+ *
+ * Mirrors `MemIndex::put`: an already-expired incoming item is dropped; an
+ * existing row is replaced only when it is expired, or when the incoming
+ * `created` is strictly greater (ties keep the incumbent).
+ */
+export async function objPut(
+  store: ObjStore,
+  meta: ObjMeta,
+  data: Uint8Array,
+): Promise<void> {
+  const { sysPrefix, ctx, appPath, createdSecs, expiresSecs, byteLength } =
+    parseObjMeta(meta);
+
+  if (appPath.length === 0) {
+    throw badRequest("appPath cannot be empty");
+  }
+
+  const now = nowSecs();
+  if (expiresSecs > 0 && expiresSecs < now) {
+    return;
+  }
+
+  const key = await objKey(meta, data);
+  await store.bucket.put(key, data);
+
+  const [old, upsert] = await store.db.batch<Record<string, unknown>>([
+    store.db
+      .prepare(
+        "SELECT r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+      )
+      .bind(sysPrefix, ctx, appPath),
+    store.db
+      .prepare(
+        `INSERT INTO obj
+           (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (sys_prefix, ctx, app_path) DO UPDATE SET
+           created = excluded.created,
+           expires = excluded.expires,
+           byte_length = excluded.byte_length,
+           meta = excluded.meta,
+           r2_key = excluded.r2_key
+         WHERE obj.created < excluded.created
+            OR (obj.expires > 0 AND obj.expires <= ?)
+         RETURNING r2_key`,
+      )
+      .bind(
+        sysPrefix,
+        ctx,
+        appPath,
+        createdSecs,
+        expiresSecs,
+        byteLength,
+        meta,
+        key,
+        now,
+      ),
+  ]);
+
+  const oldKey = old.results[0]?.r2_key as string | undefined;
+  const won = upsert.results.length > 0;
+
+  if (won) {
+    if (oldKey && oldKey !== key) {
+      await store.bucket.delete(oldKey);
+    }
+  } else if (key !== oldKey) {
+    await store.bucket.delete(key);
+  }
+}
+
+/**
+ * Get an object from the store by its metadata path.
+ *
+ * Only the `(sys_prefix, ctx, app_path)` identity of `meta` is used for the
+ * lookup; the returned meta is the one stored on write.
+ */
+export async function objGet(
+  store: ObjStore,
+  meta: ObjMeta,
+): Promise<{ meta: ObjMeta; data: Uint8Array }> {
+  const { sysPrefix, ctx, appPath } = parseObjMeta(meta);
+
+  const row = await store.db
+    .prepare(
+      "SELECT meta, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+    )
+    .bind(sysPrefix, ctx, appPath)
+    .first<ObjRow>();
+
+  if (!row) {
+    throw notFound(`Could not locate meta: ${meta}`);
+  }
+
+  const obj = await store.bucket.get(row.r2_key);
+  if (!obj) {
+    throw notFound(`Could not locate meta: ${meta}`);
+  }
+
+  return { meta: row.meta, data: new Uint8Array(await obj.arrayBuffer()) };
+}
+
+/**
+ * Remove an object from the store.
+ *
+ * Idempotent: removing a missing object is not an error (`MemIndex::rm`).
+ */
+export async function objRm(store: ObjStore, meta: ObjMeta): Promise<void> {
+  const { sysPrefix, ctx, appPath } = parseObjMeta(meta);
+
+  const res = await store.db
+    .prepare(
+      "DELETE FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ? RETURNING r2_key",
+    )
+    .bind(sysPrefix, ctx, appPath)
+    .all<{ r2_key: string }>();
+
+  const keys = res.results.map((r) => r.r2_key).filter((k) => k.length > 0);
+  if (keys.length > 0) {
+    await store.bucket.delete(keys);
+  }
+}
+
+/**
+ * List object metadata paths ordered by `created` seconds, ascending.
+ *
+ * Mirrors `MemIndex::list`, including the boundary-tie rule: all items sharing
+ * the `limit`-th item's `created_secs` are returned, even if that exceeds
+ * `limit`, so a `created_gt` continuation token cannot skip them.
+ */
+export async function objList(
+  store: ObjStore,
+  prefix: string,
+  createdGt: number,
+  limit: number,
+): Promise<ObjMeta[]> {
+  const gt = Number.isFinite(createdGt) ? createdGt : -Number.MAX_VALUE;
+  const max = Math.floor(limit);
+  if (!Number.isFinite(max) || max <= 0) {
+    return [];
+  }
+
+  // `created` of the `limit`-th matching row; null when fewer than `limit`
+  // rows match (in which case every match is returned).
+  const boundary = await store.db
+    .prepare(
+      `SELECT created FROM obj
+       WHERE created > ? AND substr(meta, 1, length(?)) = ?
+       ORDER BY created ASC LIMIT 1 OFFSET ?`,
+    )
+    .bind(gt, prefix, prefix, max - 1)
+    .first<{ created: number }>();
+
+  const cutoff = boundary ? boundary.created : null;
+
+  const res = await store.db
+    .prepare(
+      `SELECT meta FROM obj
+       WHERE created > ? AND substr(meta, 1, length(?)) = ?
+         AND (? IS NULL OR created <= ?)
+       ORDER BY created ASC`,
+    )
+    .bind(gt, prefix, prefix, cutoff, cutoff)
+    .all<{ meta: ObjMeta }>();
+
+  return res.results.map((r) => r.meta);
+}
+
+/**
+ * Prune expired objects.
+ *
+ * Mirrors `MemIndex::prune`: rows with a non-zero `expires` at or before `now`
+ * are deleted (metadata and payload).
+ */
+export async function objPrune(
+  store: ObjStore,
+  now: number = nowSecs(),
+): Promise<void> {
+  const res = await store.db
+    .prepare(
+      "DELETE FROM obj WHERE expires > 0 AND expires <= ? RETURNING r2_key",
+    )
+    .bind(now)
+    .all<{ r2_key: string }>();
+
+  const keys = res.results.map((r) => r.r2_key);
+  if (keys.length > 0) {
+    await store.bucket.delete(keys);
+  }
+}
+
+/**
+ * Sum stored bytes per context for application (`c`) objects.
+ *
+ * Mirrors `MemIndex::meter`.
+ */
+export async function objMeter(
+  store: ObjStore,
+): Promise<Record<string, number>> {
+  const res = await store.db
+    .prepare(
+      "SELECT ctx, SUM(byte_length) AS bytes FROM obj WHERE sys_prefix = 'c' GROUP BY ctx",
+    )
+    .all<{ ctx: string; bytes: number }>();
+
+  const out: Record<string, number> = {};
+  for (const r of res.results) {
+    out[r.ctx] = r.bytes ?? 0;
+  }
+  return out;
+}
