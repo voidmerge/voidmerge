@@ -104,23 +104,23 @@ async function handleList(
  * - `PUT /:ctx/_vm_/obj-put/:path{.+}`        - store raw data
  */
 export function registerObjectStore(app: App): void {
-  app.get("/:ctx/_vm_/obj-list", (c) => {
-    requireCtxAdmin(c);
+  app.get("/:ctx/_vm_/obj-list", async (c) => {
+    await requireCtxAdmin(c, c.req.param("ctx"));
     return handleList(c, "");
   });
 
-  app.get("/:ctx/_vm_/obj-list/", (c) => {
-    requireCtxAdmin(c);
+  app.get("/:ctx/_vm_/obj-list/", async (c) => {
+    await requireCtxAdmin(c, c.req.param("ctx"));
     return handleList(c, "");
   });
 
-  app.get("/:ctx/_vm_/obj-list/:app_path_prefix", (c) => {
-    requireCtxAdmin(c);
+  app.get("/:ctx/_vm_/obj-list/:app_path_prefix", async (c) => {
+    await requireCtxAdmin(c, c.req.param("ctx"));
     return handleList(c, c.req.param("app_path_prefix"));
   });
 
   app.get("/:ctx/_vm_/obj-get/:app_path", async (c) => {
-    requireCtxAdmin(c);
+    await requireCtxAdmin(c, c.req.param("ctx"));
     const ctx = c.req.param("ctx");
     const appPath = c.req.param("app_path");
 
@@ -142,7 +142,7 @@ export function registerObjectStore(app: App): void {
   });
 
   app.put("/:ctx/_vm_/obj-put/:path{.+}", async (c) => {
-    requireCtxAdmin(c);
+    await requireCtxAdmin(c, c.req.param("ctx"));
     const ctx = c.req.param("ctx");
     const path = c.req.param("path");
     const data = new Uint8Array(await c.req.arrayBuffer());

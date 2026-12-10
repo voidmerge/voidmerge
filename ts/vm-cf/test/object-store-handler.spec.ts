@@ -1,14 +1,21 @@
 import { env } from "cloudflare:workers";
 import { SELF } from "cloudflare:test";
 import {
+  CtxConfig,
+  CtxSetup,
   ObjGetResponse,
   ObjListResponse,
   parseObjMeta,
 } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
+import { setCtxConfig, setCtxSetup } from "../src/ctx-store.js";
+import type { ObjStore } from "../src/obj-store.js";
 
 const AUTH = { Authorization: "Bearer stub-token" };
 const CTX = "my-ctx";
+
+/** The object store backing the test bindings. */
+const store: ObjStore = { db: env.DB_CTX, bucket: env.R2_OBJ };
 
 /** Issue a request through the worker. */
 function req(path: string, init: RequestInit = {}): Promise<Response> {
@@ -42,6 +49,10 @@ async function clearBucket(): Promise<void> {
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
   await clearBucket();
+
+  // Every ctxadmin route requires the target context to exist, so seed CTX
+  // with a ctx-admin token matching `AUTH`.
+  await setCtxSetup(store, new CtxSetup({ c: CTX, x: ["stub-token"] }));
 });
 
 /** GET the list endpoint and decode the MessagePack response. */
@@ -94,6 +105,34 @@ describe("auth", () => {
       expect(res.status).toBe(401);
     });
   }
+
+  it("rejects an invalid ctxadmin token", async () => {
+    const res = await req(`/${CTX}/_vm_/obj-list`, {
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("accepts a sysadmin token for any context", async () => {
+    // `test` is a VM_SYS_ADMIN_TOKENS entry (see vitest.config.mts).
+    const res = await req(`/${CTX}/_vm_/obj-list`, {
+      headers: { Authorization: "Bearer test" },
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it("accepts a token stored in the context config", async () => {
+    await setCtxConfig(store, new CtxConfig({ c: CTX, x: ["config-token"] }));
+    const res = await req(`/${CTX}/_vm_/obj-list`, {
+      headers: { Authorization: "Bearer config-token" },
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it("returns 404 for an unknown context", async () => {
+    const res = await req(`/ghost/_vm_/obj-list`, { headers: AUTH });
+    expect(res.status).toBe(404);
+  });
 });
 
 describe("obj-put / obj-get", () => {

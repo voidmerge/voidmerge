@@ -1,8 +1,21 @@
+import { env } from "cloudflare:workers";
 import { SELF } from "cloudflare:test";
-import { describe, it, expect } from "vitest";
+import { CtxSetup } from "@voidmerge/voidmerge-types";
+import { beforeAll, describe, it, expect } from "vitest";
+import { setCtxSetup } from "../src/ctx-store.js";
 
 const AUTH = { Authorization: "Bearer test" };
 const ORIGIN = "https://client.example";
+const CTX = "my-ctx";
+
+// ctxadmin routes 404 for an unknown context, so the smoke tests below need
+// `my-ctx` to exist.
+beforeAll(async () => {
+  await setCtxSetup(
+    { db: env.DB_CTX, bucket: env.R2_OBJ },
+    new CtxSetup({ c: CTX, x: ["ctx-token"] }),
+  );
+});
 
 /** Issue a request through the worker. */
 function req(path: string, init: RequestInit = {}): Promise<Response> {

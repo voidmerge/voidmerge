@@ -1,5 +1,14 @@
 import type { Context } from "hono";
-import { unauthorized } from "./errors.js";
+import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
+import { notFound, unauthorized } from "./errors.js";
+import type { ObjStore } from "./obj-store.js";
+
+/**
+ * The object store backing the request's bindings.
+ */
+function store(c: Context<{ Bindings: Env }>): ObjStore {
+  return { db: c.env.DB_CTX, bucket: c.env.R2_OBJ };
+}
 
 /**
  * Extract the bearer token from an `Authorization: Bearer <token>` header.
@@ -48,25 +57,28 @@ function sysAdminTokens(env: Env): string[] {
 }
 
 /**
+ * Constant-time membership test for a secret token.
+ *
+ * Every candidate is compared, even after a match, so the number of
+ * comparisons does not depend on which (if any) candidate matched.
+ */
+function tokenMatches(candidates: string[], token: string): boolean {
+  let matched = false;
+  for (const candidate of candidates) {
+    if (timingSafeEqual(candidate, token)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+/**
  * Require a sysadmin token for a server-wide operation.
  *
  * The bearer token must match one of the configured `VM_SYS_ADMIN_TOKENS`.
  */
 export function requireSysAdmin(c: Context<{ Bindings: Env }>): void {
-  const token = bearerToken(c);
-  if (token.length === 0) {
-    throw unauthorized();
-  }
-
-  // Check every configured token, even after a match, so the number of
-  // comparisons does not depend on which token matched.
-  let authorized = false;
-  for (const adminToken of sysAdminTokens(c.env)) {
-    if (timingSafeEqual(adminToken, token)) {
-      authorized = true;
-    }
-  }
-  if (!authorized) {
+  if (!tokenMatches(sysAdminTokens(c.env), bearerToken(c))) {
     throw unauthorized();
   }
 }
@@ -74,10 +86,41 @@ export function requireSysAdmin(c: Context<{ Bindings: Env }>): void {
 /**
  * Require a ctxadmin token for a context-scoped operation.
  *
- * TODO: validate the token against the target context's admin tokens.
+ * Mirrors `Server::check_ctxadmin` (`rs/voidmerge/src/server.rs`):
+ *
+ * 1. Load the target context's setup and config. If neither is stored, the
+ *    context is unknown, which is a 404 regardless of the token.
+ * 2. A sysadmin token is accepted for any context.
+ * 3. Otherwise the token must appear in the setup's or config's ctx-admin
+ *    tokens.
+ *
+ * `ctx` is passed explicitly because the config route's target context comes
+ * from the request body, not the path segment (mirroring Rust, where the
+ * `{ctx}` path parameter is unused for `PUT /{ctx}/_vm_/config`).
  */
-export function requireCtxAdmin(c: Context): void {
-  if (bearerToken(c).length === 0) {
-    throw unauthorized();
+export async function requireCtxAdmin(
+  c: Context<{ Bindings: Env }>,
+  ctx: string,
+): Promise<void> {
+  const token = bearerToken(c);
+
+  const [setup, config] = await Promise.all([
+    getCtxSetup(store(c), ctx),
+    getCtxConfig(store(c), ctx),
+  ]);
+
+  // A context exists if it has a setup OR a config document; this mirrors
+  // `ObjWrap::list_ctx_all`, which keys the context map off both.
+  if (setup === null && config === null) {
+    throw notFound(`no context: ${ctx}`);
+  }
+
+  if (tokenMatches(sysAdminTokens(c.env), token)) {
+    return;
+  }
+
+  const ctxTokens = [...(setup?.x ?? []), ...(config?.x ?? [])];
+  if (!tokenMatches(ctxTokens, token)) {
+    throw unauthorized("action requires ctxadmin permissions");
   }
 }

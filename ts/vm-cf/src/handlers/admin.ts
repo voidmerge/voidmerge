@@ -1,8 +1,8 @@
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import type { Context } from "hono";
 import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
-import { getCtxSetup, setCtxConfig, setCtxSetup } from "../ctx-store.js";
-import { badRequest, notFound, notImplemented } from "../errors.js";
+import { setCtxConfig, setCtxSetup } from "../ctx-store.js";
+import { badRequest, notImplemented } from "../errors.js";
 import { safeStr, type ObjStore } from "../obj-store.js";
 import type { App } from "../types.js";
 
@@ -103,12 +103,8 @@ export function registerAdmin(app: App): void {
     // The target context comes from the body's `c` field, not the path
     // segment; the body must be decoded before authorization.
     const config = decodeCtxConfig(await readBody(c));
-    requireCtxAdmin(c);
+    await requireCtxAdmin(c, config.c);
     checkCtxConfig(config);
-
-    if ((await getCtxSetup(store(c), config.c)) === null) {
-      throw notFound(`no context: ${config.c}`);
-    }
 
     await setCtxConfig(store(c), config);
     return c.text("Ok");

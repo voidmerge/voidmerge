@@ -136,8 +136,25 @@ describe("PUT /ctx-setup", () => {
 
 describe("PUT /:ctx/_vm_/config", () => {
   it("requires a bearer token", async () => {
+    await putSetup(new CtxSetup({ c: CTX }));
     const res = await putConfig(CTX, new CtxConfig({ c: CTX }), {});
     expect(res.status).toBe(401);
+  });
+
+  it("rejects a token that is neither sysadmin nor ctxadmin", async () => {
+    await putSetup(new CtxSetup({ c: CTX, x: ["ctx-admin-token"] }));
+    const res = await putConfig(CTX, new CtxConfig({ c: CTX }), {
+      Authorization: "Bearer wrong-token",
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("accepts a ctxadmin token from the context setup", async () => {
+    await putSetup(new CtxSetup({ c: CTX, x: ["ctx-admin-token"] }));
+    const res = await putConfig(CTX, new CtxConfig({ c: CTX }), {
+      Authorization: "Bearer ctx-admin-token",
+    });
+    expect(res.status).toBe(200);
   });
 
   it("rejects a malformed body", async () => {
@@ -149,12 +166,15 @@ describe("PUT /:ctx/_vm_/config", () => {
     expect(res.status).toBe(400);
   });
 
-  it("rejects an unsafe context name", async () => {
+  it("returns 404 for an unsafe context name", async () => {
+    // Mirrors Rust: the target context is looked up before validation, so an
+    // unsafe (and therefore unstored) name is a 404, not a 400.
     const res = await putConfig(CTX, new CtxConfig({ c: "bad!ctx" }));
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(404);
   });
 
   it("rejects an unsafe admin token", async () => {
+    await putSetup(new CtxSetup({ c: CTX }));
     const res = await putConfig(
       CTX,
       new CtxConfig({ c: CTX, x: ["bad token"] }),
