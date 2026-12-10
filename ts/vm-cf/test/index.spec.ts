@@ -97,16 +97,16 @@ describe("messaging", () => {
 });
 
 describe("functions", () => {
-  it("invoking at the context root is stubbed", async () => {
+  it("invoking at an unknown context root is 404", async () => {
     for (const path of ["/my-ctx", "/my-ctx/"]) {
       const res = await req(path);
-      expect(res.status).toBe(501);
+      expect(res.status).toBe(404);
     }
   });
 
-  it("invoking with a sub-path is stubbed (catch-all)", async () => {
+  it("invoking an unknown context with a sub-path is 404 (catch-all)", async () => {
     const res = await req("/my-ctx/some/deep/path");
-    expect(res.status).toBe(501);
+    expect(res.status).toBe(404);
   });
 
   it("does not swallow reserved _vm_ routes", async () => {

@@ -7,6 +7,12 @@ import { createApp } from "./app.js";
 export { Msg } from "./handlers/messaging.js";
 
 /**
+ * Re-export the ctx-scoped capability entrypoint so dynamically loaded context
+ * workers can be handed a stub of it via `ctx.exports.VmOps(...)`.
+ */
+export { VmOps } from "./vm-ops.js";
+
+/**
  * The VoidMerge Cloudflare Worker.
  */
 const app = createApp();

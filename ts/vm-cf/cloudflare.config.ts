@@ -11,6 +11,7 @@ export default defineConfig({
     },
     exports: {
       Msg: exports.durableObject({ storage: "sqlite" }),
+      VmOps: exports.worker(),
     },
     env: {
       DB_CTX: bindings.d1({
