@@ -5,8 +5,14 @@
   "scripts": {
     "clean": "rimraf .wrangler/state/v3/d1",
     "dev": "yes | wrangler d1 migrations apply db-ctx --local && wrangler dev",
+    "build:types": "tsc -p ../voidmerge-types/tsconfig.json",
+    "pretest": "npm run build:types",
     "test": "vitest run",
     "cf-typegen": "wrangler types"
+  },
+  "dependencies": {
+    "@voidmerge/voidmerge-types": "^0.0.27",
+    "hono": "^4.9.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.3",

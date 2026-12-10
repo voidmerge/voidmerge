@@ -38,6 +38,6 @@
     "skipLibCheck": true,
     "types": ["./worker-configuration.d.ts", "node"]
   },
-  "exclude": ["test"],
+  "exclude": ["test", "src/poc.ts"],
   "include": ["worker-configuration.d.ts", "src/**/*.ts"]
 }
