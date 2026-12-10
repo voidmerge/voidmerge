@@ -44,18 +44,17 @@ describe("admin", () => {
     expect(res.status).toBe(401);
   });
 
-  it("PUT /ctx-setup is stubbed once authorized", async () => {
+  it("PUT /ctx-setup rejects a malformed body once authorized", async () => {
     const res = await req("/ctx-setup", { method: "PUT", headers: AUTH });
-    expect(res.status).toBe(501);
-    expect(await res.text()).toBe("Not Implemented");
+    expect(res.status).toBe(400);
   });
 
-  it("PUT /:ctx/_vm_/config is stubbed once authorized", async () => {
+  it("PUT /:ctx/_vm_/config rejects a malformed body once authorized", async () => {
     const res = await req("/my-ctx/_vm_/config", {
       method: "PUT",
       headers: AUTH,
     });
-    expect(res.status).toBe(501);
+    expect(res.status).toBe(400);
   });
 
   it("GET /_vm_/obj-backup-full (and trailing slash) is stubbed", async () => {

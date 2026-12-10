@@ -1,0 +1,189 @@
+import { env } from "cloudflare:workers";
+import { SELF } from "cloudflare:test";
+import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
+import { beforeEach, describe, expect, it } from "vitest";
+import { getCtxConfig, getCtxSetup } from "../src/ctx-store.js";
+import type { ObjStore } from "../src/obj-store.js";
+
+const AUTH = { Authorization: "Bearer stub-token" };
+const CTX = "my-ctx";
+
+const store: ObjStore = { db: env.DB_CTX, bucket: env.R2_OBJ };
+
+/** Issue a request through the worker. */
+function req(path: string, init: RequestInit = {}): Promise<Response> {
+  return SELF.fetch(`https://server.example${path}`, init);
+}
+
+/** PUT a CtxSetup document. */
+function putSetup(
+  setup: CtxSetup,
+  headers: Record<string, string> = AUTH,
+): Promise<Response> {
+  return req("/ctx-setup", {
+    method: "PUT",
+    body: setup.toMsgpack(),
+    headers,
+  });
+}
+
+/** PUT a CtxConfig document to `pathCtx`'s config route. */
+function putConfig(
+  pathCtx: string,
+  config: CtxConfig,
+  headers: Record<string, string> = AUTH,
+): Promise<Response> {
+  return req(`/${pathCtx}/_vm_/config`, {
+    method: "PUT",
+    body: config.toMsgpack(),
+    headers,
+  });
+}
+
+/** Delete every key in the R2 bucket. */
+async function clearBucket(): Promise<void> {
+  let cursor: string | undefined;
+  do {
+    const res = await env.R2_OBJ.list({ cursor, limit: 1000 });
+    const keys = res.objects.map((o) => o.key);
+    if (keys.length > 0) {
+      await env.R2_OBJ.delete(keys);
+    }
+    cursor = res.truncated ? res.cursor : undefined;
+  } while (cursor);
+}
+
+// Storage is shared across the tests in this file, so start each test from a
+// clean slate (the migrated schema persists).
+beforeEach(async () => {
+  await env.DB_CTX.prepare("DELETE FROM obj").run();
+  await clearBucket();
+});
+
+describe("PUT /ctx-setup", () => {
+  it("requires a bearer token", async () => {
+    const res = await putSetup(new CtxSetup({ c: CTX }), {});
+    expect(res.status).toBe(401);
+  });
+
+  it("rejects a malformed body", async () => {
+    const res = await req("/ctx-setup", {
+      method: "PUT",
+      headers: AUTH,
+      // A bare MessagePack string, not a map.
+      body: new Uint8Array([0xa1, 0x63]),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects an unsafe context name", async () => {
+    const res = await putSetup(new CtxSetup({ c: "bad!ctx" }));
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects an unsafe admin token", async () => {
+    const res = await putSetup(new CtxSetup({ c: CTX, x: ["bad token"] }));
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects an out-of-range max heap", async () => {
+    expect((await putSetup(new CtxSetup({ c: CTX, h: 1000 }))).status).toBe(
+      400,
+    );
+    expect((await putSetup(new CtxSetup({ c: CTX, h: 1e18 }))).status).toBe(
+      400,
+    );
+  });
+
+  it("stores a valid setup and returns Ok", async () => {
+    const setup = new CtxSetup({
+      c: CTX,
+      x: ["token-a", "token-b"],
+      t: 12.5,
+      h: 1048576,
+    });
+
+    const res = await putSetup(setup);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/plain");
+    expect(await res.text()).toBe("Ok");
+
+    expect(await getCtxSetup(store, CTX)).toEqual(setup);
+  });
+
+  it("replaces an existing setup", async () => {
+    await putSetup(new CtxSetup({ c: CTX, x: ["old"] }));
+    const updated = new CtxSetup({ c: CTX, x: ["new"], t: 30, h: 2097152 });
+    expect((await putSetup(updated)).status).toBe(200);
+
+    expect(await getCtxSetup(store, CTX)).toEqual(updated);
+  });
+
+  it("returns Not Implemented for the delete flag and stores nothing", async () => {
+    const res = await putSetup(new CtxSetup({ c: CTX, d: true }));
+    expect(res.status).toBe(501);
+    expect(await res.text()).toBe("Not Implemented");
+    expect(await getCtxSetup(store, CTX)).toBeNull();
+  });
+});
+
+describe("PUT /:ctx/_vm_/config", () => {
+  it("requires a bearer token", async () => {
+    const res = await putConfig(CTX, new CtxConfig({ c: CTX }), {});
+    expect(res.status).toBe(401);
+  });
+
+  it("rejects a malformed body", async () => {
+    const res = await req(`/${CTX}/_vm_/config`, {
+      method: "PUT",
+      headers: AUTH,
+      body: new Uint8Array([0xa1, 0x63]),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects an unsafe context name", async () => {
+    const res = await putConfig(CTX, new CtxConfig({ c: "bad!ctx" }));
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects an unsafe admin token", async () => {
+    const res = await putConfig(
+      CTX,
+      new CtxConfig({ c: CTX, x: ["bad token"] }),
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it("returns 404 when the context is not set up", async () => {
+    const res = await putConfig("ghost", new CtxConfig({ c: "ghost" }));
+    expect(res.status).toBe(404);
+  });
+
+  it("stores a valid config after setup and returns Ok", async () => {
+    await putSetup(new CtxSetup({ c: CTX }));
+
+    const config = new CtxConfig({
+      c: CTX,
+      x: ["admin-token"],
+      l: "export default () => 'hi';",
+      e: { KEY: "value" },
+    });
+    const res = await putConfig(CTX, config);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("Ok");
+
+    expect(await getCtxConfig(store, CTX)).toEqual(config);
+  });
+
+  it("targets the body's c field, not the path segment", async () => {
+    await putSetup(new CtxSetup({ c: CTX }));
+
+    const config = new CtxConfig({ c: CTX, l: "code" });
+    const res = await putConfig("other-ctx", config);
+    expect(res.status).toBe(200);
+
+    expect(await getCtxConfig(store, CTX)).toEqual(config);
+    expect(await getCtxConfig(store, "other-ctx")).toBeNull();
+  });
+});
