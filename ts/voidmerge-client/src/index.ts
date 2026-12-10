@@ -1,5 +1,21 @@
-import { unpack } from "msgpackr/unpack";
-//import { pack } from "msgpackr/pack";
+import {
+  CtxConfig,
+  CtxSetup,
+  Message,
+  MessageApp,
+  ObjGetResponse,
+  ObjListResponse,
+} from "@voidmerge/voidmerge-types";
+
+export {
+  CtxConfig,
+  CtxSetup,
+  Message,
+  MessageApp,
+  MessagePeer,
+  ObjGetResponse,
+  ObjListResponse,
+} from "@voidmerge/voidmerge-types";
 
 /**
  * Default per-request timeout in milliseconds.
@@ -198,24 +214,60 @@ export async function fnCall(
 }
 
 /**
- * A VoidMerge app message.
+ * Set up (or delete) a VoidMerge server context. Requires a sysadmin token.
  */
-export interface MessageApp {
-  /**
-   * Message type.
-   */
-  type: "app";
-
-  /**
-   * Message payload.
-   */
-  msg: Uint8Array;
+export async function ctxSetup(
+  input: {
+    url: URL | string;
+    token: string;
+    ctx: string;
+    delete?: boolean;
+    ctxAdmin?: string[];
+    timeoutSecs?: number;
+    maxHeapBytes?: number;
+  } & RequestOptions,
+): Promise<void> {
+  const {
+    url,
+    token,
+    ctx,
+    delete: del,
+    ctxAdmin,
+    timeoutSecs,
+    maxHeapBytes,
+  } = input;
+  const setup = new CtxSetup({
+    c: ctx,
+    d: del,
+    x: ctxAdmin,
+    t: timeoutSecs,
+    h: maxHeapBytes,
+  });
+  await put(url, "ctx-setup", token, setup.toMsgpack(), input);
 }
 
 /**
- * A VoidMerge message.
+ * Configure a VoidMerge server context. Requires a ctxadmin token.
  */
-export type Message = MessageApp;
+export async function ctxConfig(
+  input: {
+    url: URL | string;
+    token: string;
+    ctx: string;
+    ctxAdmin?: string[];
+    code?: string;
+    codeEnv?: unknown;
+  } & RequestOptions,
+): Promise<void> {
+  const { url, token, ctx, ctxAdmin, code, codeEnv } = input;
+  const config = new CtxConfig({
+    c: ctx,
+    x: ctxAdmin,
+    l: code,
+    e: codeEnv,
+  });
+  await put(url, `${ctx}/_vm_/config`, token, config.toMsgpack(), input);
+}
 
 /**
  * A VoidMerge listening websocket connection
@@ -287,21 +339,15 @@ export class MsgListener {
           return;
         }
 
-        const raw = unpack(buffer);
-
-        if (!raw || typeof raw !== "object" || typeof raw.type !== "string") {
+        let msg: Message;
+        try {
+          msg = Message.fromMsgpack(buffer);
+        } catch (_err) {
           return;
         }
 
-        if (raw.type === "app") {
-          if (raw.msg instanceof Uint8Array) {
-            handler({
-              msg: {
-                type: "app",
-                msg: raw.msg,
-              },
-            });
-          }
+        if (msg instanceof MessageApp) {
+          handler({ msg });
         }
       };
     });
@@ -356,7 +402,7 @@ export async function objList(
     createdGt?: string | number;
     limit?: string | number;
   } & RequestOptions,
-): Promise<{ metaList: string[] }> {
+): Promise<ObjListResponse> {
   const { url, token, ctx, appPathPrefix, createdGt, limit } = input;
   const c = createdGt ? createdGt.toString() : "0";
   const l = limit ? limit.toString() : "1000";
@@ -364,22 +410,13 @@ export async function objList(
     url,
     `${ctx}/_vm_/obj-list/${appPathPrefix}`,
     {
-      createdGt: c,
+      "created-gt": c,
       limit: l,
     },
     token,
     input,
   );
-  const raw = unpack(res);
-  if (!raw || typeof raw !== "object" || !Array.isArray(raw.metaList)) {
-    throw new Error("invalid objList response type");
-  }
-  for (const item of raw.metaList) {
-    if (typeof item !== "string") {
-      throw new Error("invalid objList response type");
-    }
-  }
-  return { metaList: raw.metaList };
+  return ObjListResponse.fromMsgpack(res);
 }
 
 /**
@@ -392,7 +429,7 @@ export async function objGet(
     ctx: string;
     appPath: string;
   } & RequestOptions,
-): Promise<{ meta: string; data: Uint8Array }> {
+): Promise<ObjGetResponse> {
   const { url, token, ctx, appPath } = input;
   const res = await get(
     url,
@@ -401,14 +438,5 @@ export async function objGet(
     token,
     input,
   );
-  const raw = unpack(res);
-  if (
-    !raw ||
-    typeof raw !== "object" ||
-    typeof raw.meta !== "string" ||
-    !(raw.data instanceof Uint8Array)
-  ) {
-    throw new Error("invalid objGet response type");
-  }
-  return raw;
+  return ObjGetResponse.fromMsgpack(res);
 }

@@ -8,6 +8,16 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./vm-node-test-server": {
+      "types": "./dist/vm-node-test-server.d.ts",
+      "import": "./dist/vm-node-test-server.js"
+    }
+  },
   "type": "module",
   "scripts": {
     "build": "npm run build --include-workspace-root -w",
@@ -16,6 +26,6 @@
     "test": "npm test --include-workspace-root -w"
   },
   "dependencies": {
-    "msgpackr": "^1.11.5"
+    "@voidmerge/voidmerge-types": "^0.0.27"
   }
 }

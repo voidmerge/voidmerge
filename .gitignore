@@ -11,6 +11,7 @@ node_modules
 /ts/doc/dist
 /ts/doc/docs
 /ts/test-integration/dist
+/ts/voidmerge-cli/dist
 /ts/voidmerge-client/dist
 /ts/voidmerge-client/docs
 /ts/voidmerge-code/dist
