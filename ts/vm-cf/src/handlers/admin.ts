@@ -4,6 +4,7 @@ import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
 import { setCtxConfig, setCtxSetup } from "../ctx-store.js";
 import { badRequest, notImplemented } from "../errors.js";
 import { safeStr, type ObjStore } from "../obj-store.js";
+import { SCHEDULER_NAME } from "../scheduler.js";
 import type { App } from "../types.js";
 
 /**
@@ -19,6 +20,22 @@ const MAX_HEAP_MIB = 0xffffffff;
  */
 function store(c: Context<{ Bindings: Env }>): ObjStore {
   return { db: c.env.DB_CTX, bucket: c.env.R2_OBJ };
+}
+
+/**
+ * The scheduler stub, used to invalidate a context's cached cron interval when
+ * its setup or config changes.
+ *
+ * The binding shape is applied via a cast so this does not depend on the
+ * generated `Env`/`Exports` types (mirrors the `Msg` cast in `vm-ops.ts`).
+ */
+function scheduler(c: Context<{ Bindings: Env }>): {
+  invalidate(ctx: string): Promise<void>;
+} {
+  const ns = c.env.CRON as unknown as DurableObjectNamespace;
+  return ns.getByName(SCHEDULER_NAME) as unknown as {
+    invalidate(ctx: string): Promise<void>;
+  };
 }
 
 /**
@@ -96,6 +113,10 @@ export function registerAdmin(app: App): void {
     }
 
     await setCtxSetup(store(c), setup);
+
+    // A new context may request cron; invalidate so the scheduler resolves it.
+    await scheduler(c).invalidate(setup.c);
+
     return c.text("Ok");
   });
 
@@ -107,6 +128,10 @@ export function registerAdmin(app: App): void {
     checkCtxConfig(config);
 
     await setCtxConfig(store(c), config);
+
+    // The code (and thus the requested cron interval) may have changed.
+    await scheduler(c).invalidate(config.c);
+
     return c.text("Ok");
   });
 

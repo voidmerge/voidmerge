@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 import { DB_CTX_ID } from "./ids.js";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
@@ -10,9 +10,16 @@ export default defineConfig({
     observability: {
       enabled: true,
     },
+    triggers: [
+      // Watchdog only: bootstraps/repairs the scheduler's alarm and forces a
+      // context-list refresh. Cron execution itself happens in the Scheduler
+      // Durable Object, not here.
+      triggers.scheduled({ schedule: "*/15 * * * *" }),
+    ],
     exports: {
       Msg: exports.durableObject({ storage: "sqlite" }),
       VmOps: exports.worker(),
+      Scheduler: exports.durableObject({ storage: "sqlite" }),
     },
     env: {
       DB_CTX: bindings.d1({
@@ -25,6 +32,10 @@ export default defineConfig({
       VM_SYS_ADMIN_TOKENS: bindings.secret(),
       LOADER: bindings.workerLoader(),
       MSG: bindings.durableObject({ worker: "vm-cf", exportName: "Msg" }),
+      CRON: bindings.durableObject({
+        worker: "vm-cf",
+        exportName: "Scheduler",
+      }),
       R2_OBJ: bindings.r2({ name: "vm-obj" }),
     },
   },

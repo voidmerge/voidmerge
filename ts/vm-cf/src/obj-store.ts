@@ -261,27 +261,72 @@ export async function objList(
 }
 
 /**
- * Prune expired objects.
+ * Prune expired objects in bounded batches.
  *
  * Mirrors `MemIndex::prune`: rows with a non-zero `expires` at or before `now`
- * are deleted (metadata and payload).
+ * are deleted (metadata and payload). Deletion is chunked so a large expiration
+ * sweep cannot issue one unbounded statement.
+ *
+ * Each delete re-checks `expires <= now`, so a row freshened by a concurrent
+ * `objPut` is left intact and its now-live payload is not removed.
  */
 export async function objPrune(
   store: ObjStore,
   now: number = nowSecs(),
+  limit = 1000,
 ): Promise<void> {
-  const res = await store.db
-    .prepare(
-      "DELETE FROM obj WHERE expires > 0 AND expires <= ? RETURNING r2_key",
-    )
-    .bind(now)
-    .all<{ r2_key: string | null }>();
+  const max = Math.floor(limit);
+  if (!Number.isFinite(max) || max <= 0) {
+    return;
+  }
 
-  const keys = res.results
-    .map((r) => r.r2_key)
-    .filter((k): k is string => k !== null);
-  if (keys.length > 0) {
-    await store.bucket.delete(keys);
+  // Chunk size for both the candidate select and the delete batch.
+  const CHUNK = 100;
+
+  for (let i = 0; i < max; i += CHUNK) {
+    const take = Math.min(CHUNK, max - i);
+
+    const candidates = await store.db
+      .prepare(
+        `SELECT sys_prefix, ctx, app_path FROM obj
+         WHERE expires > 0 AND expires <= ?
+         LIMIT ?`,
+      )
+      .bind(now, take)
+      .all<{ sys_prefix: string; ctx: string; app_path: string }>();
+
+    if (candidates.results.length === 0) {
+      return;
+    }
+
+    const deletes = candidates.results.map((row) =>
+      store.db
+        .prepare(
+          `DELETE FROM obj
+           WHERE sys_prefix = ? AND ctx = ? AND app_path = ?
+             AND expires > 0 AND expires <= ?
+           RETURNING r2_key`,
+        )
+        .bind(row.sys_prefix, row.ctx, row.app_path, now),
+    );
+
+    const results = await store.db.batch<{ r2_key: string | null }>(deletes);
+
+    const keys: string[] = [];
+    for (const result of results) {
+      for (const row of result.results) {
+        if (row.r2_key !== null && row.r2_key.length > 0) {
+          keys.push(row.r2_key);
+        }
+      }
+    }
+    if (keys.length > 0) {
+      await store.bucket.delete(keys);
+    }
+
+    if (candidates.results.length < take) {
+      return;
+    }
   }
 }
 

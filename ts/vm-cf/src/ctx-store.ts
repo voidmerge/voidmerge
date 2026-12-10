@@ -1,4 +1,9 @@
-import { CtxConfig, CtxSetup, formatObjMeta } from "@voidmerge/voidmerge-types";
+import {
+  CtxConfig,
+  CtxSetup,
+  formatObjMeta,
+  parseObjMeta,
+} from "@voidmerge/voidmerge-types";
 import {
   nowSecs,
   objGet,
@@ -107,4 +112,30 @@ export async function getCtxConfig(
 ): Promise<CtxConfig | null> {
   const data = await getDoc(store, SYS_CTX_CONFIG, ctx, CONFIG_PATH);
   return data === null ? null : CtxConfig.fromMsgpack(data);
+}
+
+/**
+ * List every context that has a stored config document.
+ *
+ * Mirrors the config half of `ObjWrap::list_ctx_all`
+ * (`rs/voidmerge/src/obj.rs`): page the `d/` (SYS_CTX_CONFIG) object metas and
+ * collect the distinct context identifiers. Used by the scheduler to discover
+ * contexts (including any written out of band).
+ */
+export async function listCtxAll(store: ObjStore): Promise<string[]> {
+  const metas = await objList(
+    store,
+    `${SYS_CTX_CONFIG}/`,
+    -Number.MAX_VALUE,
+    10000,
+  );
+  const ctxs = new Set<string>();
+  for (const meta of metas) {
+    try {
+      ctxs.add(parseObjMeta(meta).ctx);
+    } catch {
+      // Ignore malformed meta paths.
+    }
+  }
+  return [...ctxs];
 }

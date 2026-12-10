@@ -24,7 +24,7 @@ const SUB_REQUESTS = 1000;
  * the wrapper below). The wrapper source is also part of the cache key, so this
  * is belt-and-braces.
  */
-const RUNNER_VERSION = 1;
+const RUNNER_VERSION = 2;
 
 /**
  * The fixed wrapper module loaded into every dynamic worker.
@@ -34,13 +34,17 @@ const RUNNER_VERSION = 1;
  * dispatches a single invocation to `globalThis.vm`. The object check
  * (`objCheckReq`) is run *inside* the sandbox, before the host stores anything,
  * matching the Rust server's `op_obj_put`.
+ *
+ * A single `invoke` entrypoint serves all three request kinds so function
+ * invocations, cron executions, and code-config probes share one cached worker
+ * per context/code/environment.
  */
 const WRAPPER = `
 import 'user-code';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 
 export class Code extends WorkerEntrypoint {
-  async fn(req) {
+  async invoke(req) {
     try {
       const ops = this.env.VM_OPS;
       const ctx = this.env.CTX;
@@ -69,30 +73,55 @@ export class Code extends WorkerEntrypoint {
         msgSend: (input) => ops.msgSend(input),
       };
 
-      const res = await globalThis.vm({
-        type: 'fnReq',
-        method: req.method,
-        path: req.path,
-        body: req.body instanceof Uint8Array ? req.body : new Uint8Array(0),
-        headers: req.headers || {},
-      });
-
-      if (!res || typeof res !== 'object' || res.type !== 'fnResOk') {
-        throw new Error('invalid response from vm');
+      if (req.type === 'fnReq') {
+        const res = await globalThis.vm({
+          type: 'fnReq',
+          method: req.method,
+          path: req.path,
+          body: req.body instanceof Uint8Array ? req.body : new Uint8Array(0),
+          headers: req.headers || {},
+        });
+        if (!res || typeof res !== 'object' || res.type !== 'fnResOk') {
+          throw new Error('invalid response from vm');
+        }
+        return {
+          type: 'fnResOk',
+          status: typeof res.status === 'number' ? res.status : 200,
+          body: res.body instanceof Uint8Array ? res.body : new Uint8Array(0),
+          headers:
+            res.headers && typeof res.headers === 'object' ? res.headers : {},
+        };
       }
 
-      return {
-        type: 'fnResOk',
-        status: typeof res.status === 'number' ? res.status : 200,
-        body: res.body instanceof Uint8Array ? res.body : new Uint8Array(0),
-        headers:
-          res.headers && typeof res.headers === 'object' ? res.headers : {},
-      };
+      if (req.type === 'cronReq') {
+        const res = await globalThis.vm({ type: 'cronReq' });
+        if (!res || res.type !== 'cronResOk') {
+          throw new Error('invalid response from vm');
+        }
+        return { type: 'cronResOk' };
+      }
+
+      if (req.type === 'codeConfigReq') {
+        const res = await globalThis.vm({ type: 'codeConfigReq' });
+        if (!res || res.type !== 'codeConfigResOk') {
+          throw new Error('invalid response from vm');
+        }
+        const secs = res.cronIntervalSecs;
+        return {
+          type: 'codeConfigResOk',
+          cronIntervalSecs:
+            typeof secs === 'number' && Number.isFinite(secs) && secs > 0
+              ? secs
+              : null,
+        };
+      }
+
+      throw new Error('invalid request type: ' + req.type);
     } catch (err) {
       // Return a structured error rather than letting the rejection cross the
       // RPC boundary, which workerd reports as an "uncaught exception".
       return {
-        type: 'fnError',
+        type: 'vmError',
         message: err && err.message ? String(err.message) : String(err),
       };
     }
@@ -103,17 +132,7 @@ export class Code extends WorkerEntrypoint {
 /**
  * Inputs to a single context function invocation.
  */
-export interface RunFnInput {
-  /** The host bindings (including the worker loader). */
-  env: Env;
-  /** The ctx-scoped {@link VmOps} service-binding stub to expose to the guest. */
-  ops: unknown;
-  /** The target context identifier. */
-  ctx: string;
-  /** The context's stored configuration. */
-  config: CtxConfig;
-  /** The context's function timeout, in seconds. */
-  timeoutSecs: number;
+export interface RunFnInput extends SandboxInput {
   /** The HTTP method. */
   method: string;
   /** The sub-path after the context (empty at the context root). */
@@ -125,15 +144,26 @@ export interface RunFnInput {
 }
 
 /**
+ * Inputs shared by every sandbox invocation (function, cron, code-config).
+ */
+export interface SandboxInput {
+  /** The host bindings (including the worker loader). */
+  env: Env;
+  /** The ctx-scoped {@link VmOps} service-binding stub to expose to the guest. */
+  ops: unknown;
+  /** The target context identifier. */
+  ctx: string;
+  /** The context's stored configuration. */
+  config: CtxConfig;
+  /** The context's function timeout, in seconds. */
+  timeoutSecs: number;
+}
+
+/**
  * The RPC shape exposed by the generated `Code` entrypoint.
  */
 interface CodeEntrypoint {
-  fn(req: {
-    method: string;
-    path: string;
-    body?: Uint8Array;
-    headers: Record<string, string>;
-  }): Promise<unknown>;
+  invoke(req: unknown): Promise<unknown>;
 }
 
 /**
@@ -217,7 +247,7 @@ function responseBody(body: unknown): Uint8Array {
 function toResponse(raw: unknown): Response {
   if (raw !== null && typeof raw === "object") {
     const kind = (raw as { type?: unknown }).type;
-    if (kind === "fnError") {
+    if (kind === "fnError" || kind === "vmError") {
       const message = (raw as { message?: unknown }).message;
       throw internalServerError(
         typeof message === "string" ? message : "fn error",
@@ -269,15 +299,14 @@ function toResponse(raw: unknown): Response {
 }
 
 /**
- * Run one context function invocation in a sandboxed dynamic worker.
+ * Acquire the sandboxed dynamic worker for a context and dispatch one request.
  *
  * The worker is cached by a content-derived key and has no outbound network
  * access. Its only capabilities are the ctx-scoped {@link VmOps} stub and the
  * context's code environment.
  */
-export async function runFn(input: RunFnInput): Promise<Response> {
-  const { env, ops, ctx, config, timeoutSecs, method, path } = input;
-  const { headers, body } = input;
+async function invoke(input: SandboxInput, req: unknown): Promise<unknown> {
+  const { env, ops, ctx, config, timeoutSecs } = input;
 
   const name = await cacheKey(ctx, config, timeoutSecs);
   const worker = env.LOADER.get(name, () =>
@@ -285,7 +314,74 @@ export async function runFn(input: RunFnInput): Promise<Response> {
   );
 
   const entry = worker.getEntrypoint("Code") as unknown as CodeEntrypoint;
-  const raw = await entry.fn({ method, path, body, headers });
+  return await entry.invoke(req);
+}
 
+/**
+ * Run one context function invocation in a sandboxed dynamic worker.
+ */
+export async function runFn(input: RunFnInput): Promise<Response> {
+  const { method, path, headers, body } = input;
+  const raw = await invoke(input, {
+    type: "fnReq",
+    method,
+    path,
+    body,
+    headers,
+  });
   return toResponse(raw);
+}
+
+/**
+ * Run one cron execution in a sandboxed dynamic worker.
+ *
+ * `codeConfigReq` and `cronReq` share the context's cached worker, so this is
+ * the timer-path equivalent of {@link runFn}. Throws when the guest fails.
+ */
+export async function runCron(input: SandboxInput): Promise<void> {
+  const raw = await invoke(input, { type: "cronReq" });
+  if (raw === null || typeof raw !== "object") {
+    throw internalServerError("invalid cron response");
+  }
+  const kind = (raw as { type?: unknown }).type;
+  if (kind === "vmError") {
+    const message = (raw as { message?: unknown }).message;
+    throw internalServerError(
+      typeof message === "string" ? message : "cron error",
+    );
+  }
+  if (kind !== "cronResOk") {
+    throw internalServerError("invalid cron response");
+  }
+}
+
+/**
+ * Execute the context's code-config handler in a sandboxed dynamic worker and
+ * return its requested cron interval in seconds, or `null` when it did not
+ * request cron.
+ *
+ * Used by the scheduler to resolve (and cache) `cronIntervalSecs`; it is never
+ * run on the cron timer path. Throws when the guest fails.
+ */
+export async function runCodeConfig(
+  input: SandboxInput,
+): Promise<number | null> {
+  const raw = await invoke(input, { type: "codeConfigReq" });
+  if (raw === null || typeof raw !== "object") {
+    throw internalServerError("invalid code config response");
+  }
+  const kind = (raw as { type?: unknown }).type;
+  if (kind === "vmError") {
+    const message = (raw as { message?: unknown }).message;
+    throw internalServerError(
+      typeof message === "string" ? message : "code config error",
+    );
+  }
+  if (kind !== "codeConfigResOk") {
+    throw internalServerError("invalid code config response");
+  }
+  const secs = (raw as { cronIntervalSecs?: unknown }).cronIntervalSecs;
+  return typeof secs === "number" && Number.isFinite(secs) && secs > 0
+    ? secs
+    : null;
 }
