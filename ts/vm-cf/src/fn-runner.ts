@@ -41,52 +41,61 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 
 export class Code extends WorkerEntrypoint {
   async fn(req) {
-    const ops = this.env.VM_OPS;
-    const ctx = this.env.CTX;
-    const codeEnv = this.env.CODE_ENV;
+    try {
+      const ops = this.env.VM_OPS;
+      const ctx = this.env.CTX;
+      const codeEnv = this.env.CODE_ENV;
 
-    const runCheck = async (meta, data) => {
-      const r = await globalThis.vm({ type: 'objCheckReq', data, meta });
-      if (!r || r.type !== 'objCheckResOk') {
-        throw new Error('object check failed');
+      const runCheck = async (meta, data) => {
+        const r = await globalThis.vm({ type: 'objCheckReq', data, meta });
+        if (!r || r.type !== 'objCheckResOk') {
+          throw new Error('object check failed');
+        }
+      };
+
+      globalThis.VM = {
+        ctx: () => ctx,
+        env: () => codeEnv,
+        objGet: (input) => ops.objGet(input),
+        objRm: (input) => ops.objRm(input),
+        objList: (input) => ops.objList(input),
+        objPut: async (input) => {
+          const meta = await ops.objNorm(input);
+          await runCheck(meta, input.data);
+          return await ops.objPut({ meta, data: input.data });
+        },
+        msgNew: () => ops.msgNew(),
+        msgList: () => ops.msgList(),
+        msgSend: (input) => ops.msgSend(input),
+      };
+
+      const res = await globalThis.vm({
+        type: 'fnReq',
+        method: req.method,
+        path: req.path,
+        body: req.body instanceof Uint8Array ? req.body : new Uint8Array(0),
+        headers: req.headers || {},
+      });
+
+      if (!res || typeof res !== 'object' || res.type !== 'fnResOk') {
+        throw new Error('invalid response from vm');
       }
-    };
 
-    globalThis.VM = {
-      ctx: () => ctx,
-      env: () => codeEnv,
-      objGet: (input) => ops.objGet(input),
-      objRm: (input) => ops.objRm(input),
-      objList: (input) => ops.objList(input),
-      objPut: async (input) => {
-        const meta = await ops.objNorm(input);
-        await runCheck(meta, input.data);
-        return await ops.objPut({ meta, data: input.data });
-      },
-      msgNew: () => ops.msgNew(),
-      msgList: () => ops.msgList(),
-      msgSend: (input) => ops.msgSend(input),
-    };
-
-    const res = await globalThis.vm({
-      type: 'fnReq',
-      method: req.method,
-      path: req.path,
-      body: req.body instanceof Uint8Array ? req.body : new Uint8Array(0),
-      headers: req.headers || {},
-    });
-
-    if (!res || typeof res !== 'object' || res.type !== 'fnResOk') {
-      throw new Error('invalid response from vm');
+      return {
+        type: 'fnResOk',
+        status: typeof res.status === 'number' ? res.status : 200,
+        body: res.body instanceof Uint8Array ? res.body : new Uint8Array(0),
+        headers:
+          res.headers && typeof res.headers === 'object' ? res.headers : {},
+      };
+    } catch (err) {
+      // Return a structured error rather than letting the rejection cross the
+      // RPC boundary, which workerd reports as an "uncaught exception".
+      return {
+        type: 'fnError',
+        message: err && err.message ? String(err.message) : String(err),
+      };
     }
-
-    return {
-      type: 'fnResOk',
-      status: typeof res.status === 'number' ? res.status : 200,
-      body: res.body instanceof Uint8Array ? res.body : new Uint8Array(0),
-      headers:
-        res.headers && typeof res.headers === 'object' ? res.headers : {},
-    };
   }
 }
 `;
@@ -206,11 +215,18 @@ function responseBody(body: unknown): Uint8Array {
  * the status defaults to 200 and invalid header entries are dropped.
  */
 function toResponse(raw: unknown): Response {
-  if (
-    raw === null ||
-    typeof raw !== "object" ||
-    (raw as { type?: unknown }).type !== "fnResOk"
-  ) {
+  if (raw !== null && typeof raw === "object") {
+    const kind = (raw as { type?: unknown }).type;
+    if (kind === "fnError") {
+      const message = (raw as { message?: unknown }).message;
+      throw internalServerError(
+        typeof message === "string" ? message : "fn error",
+      );
+    }
+    if (kind !== "fnResOk") {
+      throw internalServerError("invalid fn response");
+    }
+  } else {
     throw internalServerError("invalid fn response");
   }
 
