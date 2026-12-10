@@ -14,6 +14,23 @@ import type { ObjStore } from "../src/obj-store.js";
 const AUTH = { Authorization: "Bearer stub-token" };
 const CTX = "my-ctx";
 
+/**
+ * Context code that implements the object check (accepting all data except the
+ * literal sentinel `deny`), so admin obj-puts exercise the same check path as
+ * the guest capability.
+ */
+const CODE = `
+globalThis.vm = async (req) => {
+  if (req.type === 'objCheckReq') {
+    if (new TextDecoder().decode(req.data) === 'deny') {
+      throw new Error('denied by obj check');
+    }
+    return { type: 'objCheckResOk' };
+  }
+  throw new Error('unexpected request: ' + req.type);
+};
+`;
+
 /** The object store backing the test bindings. */
 const store: ObjStore = { db: env.DB_CTX, bucket: env.R2_OBJ };
 
@@ -51,8 +68,13 @@ beforeEach(async () => {
   await clearBucket();
 
   // Every ctxadmin route requires the target context to exist, so seed CTX
-  // with a ctx-admin token matching `AUTH`.
+  // with a ctx-admin token matching `AUTH`. The config carries object-check
+  // code, since the admin obj-put route now runs the context's check.
   await setCtxSetup(store, new CtxSetup({ c: CTX, x: ["stub-token"] }));
+  await setCtxConfig(
+    store,
+    new CtxConfig({ c: CTX, x: ["stub-token"], l: CODE }),
+  );
 });
 
 /** GET the list endpoint and decode the MessagePack response. */
@@ -197,6 +219,16 @@ describe("obj-put / obj-get", () => {
 
     const bad = await put(`/${CTX}/_vm_/obj-put/bad!path/0/0`, bytes("no"));
     expect(bad.status).toBe(400);
+  });
+
+  it("runs the context object check and rejects denied data", async () => {
+    const res = await put(`/${CTX}/_vm_/obj-put/nope/0/0`, bytes("deny"));
+    expect(res.status).toBe(500);
+
+    // Nothing was stored.
+    expect((await get("nope")).status).toBe(404);
+    const listed = await list("");
+    expect(listed.body!.metaList).toEqual([]);
   });
 
   it("returns 200 with the finalized meta when the object is already expired", async () => {

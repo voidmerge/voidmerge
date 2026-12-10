@@ -24,20 +24,26 @@ const SUB_REQUESTS = 1000;
  * the wrapper below). The wrapper source is also part of the cache key, so this
  * is belt-and-braces.
  */
-const RUNNER_VERSION = 2;
+const RUNNER_VERSION = 3;
 
 /**
  * The fixed wrapper module loaded into every dynamic worker.
  *
  * It imports the context's user code (a script-style IIFE bundle that assigns
  * `globalThis.vm`), installs the `globalThis.VM` capability object, and
- * dispatches a single invocation to `globalThis.vm`. The object check
- * (`objCheckReq`) is run *inside* the sandbox, before the host stores anything,
- * matching the Rust server's `op_obj_put`.
+ * dispatches a single invocation to `globalThis.vm`.
  *
- * A single `invoke` entrypoint serves all three request kinds so function
- * invocations, cron executions, and code-config probes share one cached worker
- * per context/code/environment.
+ * The object check (`objCheckReq`) is exposed as an `invoke` request kind so
+ * that *any* host-side obj-put path (the admin route, or the ctx-scoped
+ * {@link VmOps} capability) can run it through the same entrypoint before the
+ * host stores anything. Guest `VM.objPut` calls go through {@link VmOps}, which
+ * re-enters this worker with `objCheckReq`; matching the Rust server's
+ * `op_obj_put` and `Server::obj_put`, both of which funnel into the context's
+ * `obj_check_req`.
+ *
+ * A single `invoke` entrypoint serves all request kinds so function
+ * invocations, cron executions, code-config probes, and object checks share one
+ * cached worker per context/code/environment.
  */
 const WRAPPER = `
 import 'user-code';
@@ -50,28 +56,29 @@ export class Code extends WorkerEntrypoint {
       const ctx = this.env.CTX;
       const codeEnv = this.env.CODE_ENV;
 
-      const runCheck = async (meta, data) => {
-        const r = await globalThis.vm({ type: 'objCheckReq', data, meta });
-        if (!r || r.type !== 'objCheckResOk') {
-          throw new Error('object check failed');
-        }
-      };
-
       globalThis.VM = {
         ctx: () => ctx,
         env: () => codeEnv,
         objGet: (input) => ops.objGet(input),
         objRm: (input) => ops.objRm(input),
         objList: (input) => ops.objList(input),
-        objPut: async (input) => {
-          const meta = await ops.objNorm(input);
-          await runCheck(meta, input.data);
-          return await ops.objPut({ meta, data: input.data });
-        },
+        objPut: (input) => ops.objPut(input),
         msgNew: () => ops.msgNew(),
         msgList: () => ops.msgList(),
         msgSend: (input) => ops.msgSend(input),
       };
+
+      if (req.type === 'objCheckReq') {
+        const r = await globalThis.vm({
+          type: 'objCheckReq',
+          data: req.data,
+          meta: req.meta,
+        });
+        if (!r || r.type !== 'objCheckResOk') {
+          throw new Error('object check failed');
+        }
+        return { type: 'objCheckResOk' };
+      }
 
       if (req.type === 'fnReq') {
         const res = await globalThis.vm({
@@ -330,6 +337,45 @@ export async function runFn(input: RunFnInput): Promise<Response> {
     headers,
   });
   return toResponse(raw);
+}
+
+/**
+ * Inputs to a single object-check invocation.
+ */
+export interface RunObjCheckInput extends SandboxInput {
+  /** The finalized object meta path the host intends to store. */
+  meta: string;
+  /** The raw payload the host intends to store. */
+  data: Uint8Array;
+}
+
+/**
+ * Run the context's object check (`objCheckReq`) in its sandboxed dynamic
+ * worker, rejecting when the guest does not answer `objCheckResOk`.
+ *
+ * This is the single host-side entry point for the check: every obj-put path
+ * (the admin route and the {@link VmOps} capability) funnels through it, so no
+ * caller can store a context object without the context having approved it.
+ */
+export async function runObjCheck(input: RunObjCheckInput): Promise<void> {
+  const raw = await invoke(input, {
+    type: "objCheckReq",
+    meta: input.meta,
+    data: input.data,
+  });
+  if (raw === null || typeof raw !== "object") {
+    throw internalServerError("invalid object check response");
+  }
+  const kind = (raw as { type?: unknown }).type;
+  if (kind === "vmError") {
+    const message = (raw as { message?: unknown }).message;
+    throw internalServerError(
+      typeof message === "string" ? message : "object check failed",
+    );
+  }
+  if (kind !== "objCheckResOk") {
+    throw internalServerError("invalid object check response");
+  }
 }
 
 /**

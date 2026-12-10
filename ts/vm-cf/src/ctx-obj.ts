@@ -1,0 +1,98 @@
+import { CtxConfig, parseObjMeta } from "@voidmerge/voidmerge-types";
+import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
+import { badRequest, internalServerError } from "./errors.js";
+import { runObjCheck } from "./fn-runner.js";
+import { nowSecs, objPut, safeStr, type ObjStore } from "./obj-store.js";
+
+/**
+ * Inputs to {@link putCtxObject}.
+ */
+export interface PutCtxObjectInput {
+  /** The host bindings. */
+  env: Env;
+  /** The context the object belongs to; must match the meta's `ctx` segment. */
+  ctx: string;
+  /** The raw meta path (`c/{ctx}/{...}`) before created/byteLength stamping. */
+  rawMeta: string;
+  /** The raw payload to store. */
+  data: Uint8Array;
+  /**
+   * When true, preserve an explicit `created` segment (`>= 1`) verbatim,
+   * mirroring `Server::obj_put`; when false, always stamp the current time,
+   * mirroring the guest `op_obj_put`.
+   */
+  preserveCreated: boolean;
+  /** The ctx-scoped `VmOps` stub bound into the sandbox worker. */
+  ops: unknown;
+}
+
+/**
+ * The object store backing the host's bindings.
+ */
+function store(env: Env): ObjStore {
+  return { db: env.DB_CTX, bucket: env.R2_OBJ };
+}
+
+/**
+ * Store a context (`c/{ctx}`) object, running the context's object check first.
+ *
+ * This is the single host-side chokepoint for context obj-puts: both the admin
+ * `PUT /:ctx/_vm_/obj-put/:path{.+}` route and the guest `VM.objPut` capability
+ * (via {@link VmOps}) call it, so no path can store an object without the
+ * context having approved it. Mirrors the Rust `Server::obj_put` (admin) and
+ * `op_obj_put` (guest).
+ *
+ * @returns the finalized meta path that was stored.
+ */
+export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
+  const { env, ctx, rawMeta, data, preserveCreated, ops } = input;
+
+  const {
+    sysPrefix,
+    ctx: metaCtx,
+    appPath,
+    createdSecs,
+    expiresSecs,
+  } = parseObjMeta(rawMeta);
+  if (sysPrefix !== "c") {
+    throw internalServerError("invalid sys prefix");
+  }
+  if (metaCtx !== ctx) {
+    throw internalServerError("invalid sys context");
+  }
+  safeStr(appPath);
+  if (appPath.length === 0) {
+    throw badRequest("appPath cannot be empty");
+  }
+
+  // Mirror `Server::obj_put`: an explicit non-zero `created` segment is
+  // preserved verbatim; otherwise the current time is stamped.
+  const rawCreated = rawMeta.split("/")[3] ?? "";
+  const created =
+    preserveCreated && createdSecs >= 1 ? rawCreated : String(nowSecs());
+  const meta = `c/${ctx}/${appPath}/${created}/${expiresSecs}/${data.length}`;
+
+  const objStore = store(env);
+  const [config, setup] = await Promise.all([
+    getCtxConfig(objStore, ctx),
+    getCtxSetup(objStore, ctx),
+  ]);
+
+  // Follow Rust (`ObjWrap::list_ctx_all` / `Ctx::obj_check_req`): a context
+  // with a setup but no config is still present and is checked against its
+  // default (empty) code, which simply fails the check.
+  const ctxConfig = config ?? new CtxConfig({ c: ctx });
+
+  await runObjCheck({
+    env,
+    ops,
+    ctx,
+    config: ctxConfig,
+    timeoutSecs: setup?.t ?? 10.0,
+    meta,
+    data,
+  });
+
+  await objPut(objStore, meta, data);
+  return meta;
+}

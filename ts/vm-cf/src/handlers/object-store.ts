@@ -2,19 +2,12 @@ import {
   formatObjMeta,
   ObjGetResponse,
   ObjListResponse,
-  parseObjMeta,
 } from "@voidmerge/voidmerge-types";
 import type { Context } from "hono";
 import { requireCtxAdmin } from "../auth.js";
+import { putCtxObject } from "../ctx-obj.js";
 import { badRequest } from "../errors.js";
-import {
-  nowSecs,
-  objGet,
-  objList,
-  objPut,
-  safeStr,
-  type ObjStore,
-} from "../obj-store.js";
+import { objGet, objList, type ObjStore } from "../obj-store.js";
 import type { App } from "../types.js";
 
 /**
@@ -39,6 +32,20 @@ function toBody(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
  */
 function store(c: Context<{ Bindings: Env }>): ObjStore {
   return { db: c.env.DB_CTX, bucket: c.env.R2_OBJ };
+}
+
+/**
+ * A ctx-scoped `VmOps` loopback stub, so the admin obj-put route runs the
+ * context's object check exactly as the guest capability path does.
+ *
+ * `ctx.exports` is typed on the generated `ExecutionContext`; Hono's context
+ * exposes the same object, so bridge the two ambient typings.
+ */
+function vmOps(c: Context<{ Bindings: Env }>, ctx: string): unknown {
+  const execution = c.executionCtx as unknown as {
+    exports: { VmOps(options: { props: { ctx: string } }): unknown };
+  };
+  return execution.exports.VmOps({ props: { ctx } });
 }
 
 /**
@@ -147,17 +154,17 @@ export function registerObjectStore(app: App): void {
     const path = c.req.param("path");
     const data = new Uint8Array(await c.req.arrayBuffer());
 
-    const rawMeta = `c/${ctx}/${path}`;
-    const { appPath, createdSecs, expiresSecs } = parseObjMeta(rawMeta);
-    safeStr(appPath);
-
-    // Mirror `Server::obj_put`: an unspecified/zero `created` is stamped with
-    // the current time; otherwise the literal path segment is preserved.
-    const createdRaw = rawMeta.split("/")[3] ?? "";
-    const created = createdSecs < 1 ? String(nowSecs()) : createdRaw;
-
-    const meta = `c/${ctx}/${appPath}/${created}/${expiresSecs}/${data.length}`;
-    await objPut(store(c), meta, data);
+    // Route through the shared obj-put chokepoint so the context's object check
+    // runs here too (it was previously skipped on this admin route). An
+    // explicit/zero `created` is handled per `Server::obj_put`.
+    const meta = await putCtxObject({
+      env: c.env,
+      ctx,
+      rawMeta: `c/${ctx}/${path}`,
+      data,
+      preserveCreated: true,
+      ops: vmOps(c, ctx),
+    });
     return c.text(meta);
   });
 }

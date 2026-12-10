@@ -1,16 +1,9 @@
-import { formatObjMeta, parseObjMeta } from "@voidmerge/voidmerge-types";
+import { parseObjMeta } from "@voidmerge/voidmerge-types";
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { badRequest, internalServerError, notFound } from "./errors.js";
+import { putCtxObject } from "./ctx-obj.js";
+import { internalServerError, notFound } from "./errors.js";
 import type { Msg } from "./handlers/messaging.js";
-import {
-  nowSecs,
-  objGet,
-  objList,
-  objPut,
-  objRm,
-  safeStr,
-  type ObjStore,
-} from "./obj-store.js";
+import { objGet, objList, objRm, safeStr, type ObjStore } from "./obj-store.js";
 
 /**
  * Props delivered to a {@link VmOps} instance.
@@ -51,6 +44,18 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
   }
 
   /**
+   * A ctx-scoped {@link VmOps} stub, used to re-enter the sandbox's object
+   * check. Mirrors the `VmOps` loopback wiring in `scheduler.ts` /
+   * `handlers/functions.ts`.
+   */
+  #ops(): unknown {
+    const exports = this.ctx.exports as unknown as {
+      VmOps(options: { props: VmOpsProps }): unknown;
+    };
+    return exports.VmOps({ props: { ctx: this.#ctx() } });
+  }
+
+  /**
    * Reject a meta path outside the `c/{ctx}` namespace.
    */
   #requireCtxMeta(meta: string): void {
@@ -64,42 +69,27 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
   }
 
   /**
-   * Normalize a guest-supplied meta into a finalized context object path.
+   * Store a context object, running the context's object check first.
    *
-   * Mirrors `op_obj_put` (`rs/voidmerge/src/js.rs`): the guest's `appPath` and
-   * `expires` are preserved, while `created` is stamped with the host's current
-   * time and `byte_length` is taken from the payload.
-   *
-   * The wrapper calls this *before* running the object check, so the check
-   * receives the same finalized meta that is ultimately stored.
-   */
-  async objNorm(input: { meta: string; data: Uint8Array }): Promise<string> {
-    const { appPath, expiresSecs } = parseObjMeta(input.meta);
-    safeStr(appPath);
-    if (appPath.length === 0) {
-      throw badRequest("appPath cannot be empty");
-    }
-    return formatObjMeta({
-      sysPrefix: "c",
-      ctx: this.#ctx(),
-      appPath,
-      createdSecs: nowSecs(),
-      expiresSecs,
-      byteLength: input.data.length,
-    });
-  }
-
-  /**
-   * Store an already-normalized context object.
+   * The wrapper forwards the guest's raw `{ meta, data }` unchanged; this
+   * method normalizes the meta (`created` stamped with the host's current time,
+   * `byte_length` taken from the payload), runs the check, and only then
+   * stores. This is the single chokepoint the guest obj-put path shares with
+   * the admin obj-put route (see {@link putCtxObject}).
    */
   async objPut(input: {
     meta: string;
     data: Uint8Array;
   }): Promise<{ meta: string }> {
-    this.#requireCtxMeta(input.meta);
-    safeStr(parseObjMeta(input.meta).appPath);
-    await objPut(this.#store(), input.meta, input.data);
-    return { meta: input.meta };
+    const meta = await putCtxObject({
+      env: this.env,
+      ctx: this.#ctx(),
+      rawMeta: input.meta,
+      data: input.data,
+      preserveCreated: false,
+      ops: this.#ops(),
+    });
+    return { meta };
   }
 
   /**
