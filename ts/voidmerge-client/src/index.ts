@@ -274,42 +274,9 @@ export async function ctxConfig(
  */
 export class MsgListener {
   #ws: WebSocket;
-  #pingTimer: ReturnType<typeof setInterval> | null = null;
 
   private constructor(ws: WebSocket) {
     this.#ws = ws;
-  }
-
-  /**
-   * Start sending an application-level `"ping"` heartbeat.
-   *
-   * A Cloudflare Durable Object message server advertises an automatic
-   * `"ping"`/`"pong"` reply, which lets the server observe liveness (via the
-   * auto-response timestamp) without waking the Durable Object. Note that the
-   * Rust server closes the connection on any data frame, so this is opt-in and
-   * defaults to disabled.
-   */
-  #startPing(intervalMs: number): void {
-    if (!(intervalMs > 0)) {
-      return;
-    }
-    this.#pingTimer = setInterval(() => {
-      try {
-        this.#ws.send("ping");
-      } catch {
-        // The close handler will clean up.
-      }
-    }, intervalMs);
-  }
-
-  /**
-   * Stop the heartbeat, if running.
-   */
-  #stopPing(): void {
-    if (this.#pingTimer !== null) {
-      clearInterval(this.#pingTimer);
-      this.#pingTimer = null;
-    }
   }
 
   /**
@@ -320,15 +287,9 @@ export class MsgListener {
     ctx: string;
     msgId: string;
     handler: (input: { err?: Error; msg?: Message }) => void;
-    /**
-     * When set to a positive number of milliseconds, send an application-level
-     * `"ping"` heartbeat on that interval. Defaults to disabled (no
-     * heartbeat), which is required for compatibility with the Rust server.
-     */
-    pingIntervalMs?: number;
   }): Promise<MsgListener> {
     return await new Promise((res, rej) => {
-      const { url, ctx, msgId, handler, pingIntervalMs } = input;
+      const { url, ctx, msgId, handler } = input;
 
       const listenUrl = new URL(url);
       listenUrl.pathname = `${ctx}/_vm_/msg-listen/${msgId}`;
@@ -345,22 +306,17 @@ export class MsgListener {
 
       ws.onopen = () => {
         clearTimeout(timer);
-        if (pingIntervalMs !== undefined) {
-          listener.#startPing(pingIntervalMs);
-        }
         res(listener);
       };
 
       ws.onclose = (evt: any) => {
         clearTimeout(timer);
-        listener.#stopPing();
         const reason = evt.reason || evt.toString();
         handler({ err: new Error(`closed: ${reason}`) });
       };
 
       ws.onerror = (err: any) => {
         clearTimeout(timer);
-        listener.#stopPing();
         err = err.message || err.type || err.toString();
         rej(new Error(`ws connect error: ${err}`));
         handler({ err: new Error(err) });
@@ -375,11 +331,20 @@ export class MsgListener {
           return;
         }
 
-        // Text frames are not application messages. In particular, the
-        // server's automatic `"pong"` reply to our `"ping"` heartbeat is
-        // consumed here and deliberately dropped; liveness is tracked
-        // server-side, so the client has nothing to do with it.
+        // Text frames are control frames, not application messages. The
+        // server asks for a heartbeat with `"req-ping"`; we answer with
+        // `"ping"`, which the server's runtime auto-responds to with `"pong"`
+        // (dropped here). Any other text frame is ignored. Answering only on
+        // request keeps the client compatible with the Rust server, which
+        // closes the connection on any unsolicited data frame.
         if (typeof evt.data === "string") {
+          if (evt.data === "req-ping") {
+            try {
+              ws.send("ping");
+            } catch {
+              // The close handler will clean up.
+            }
+          }
           return;
         }
 
@@ -411,7 +376,6 @@ export class MsgListener {
    * Close the listener.
    */
   async close(): Promise<void> {
-    this.#stopPing();
     this.#ws.close();
   }
 }

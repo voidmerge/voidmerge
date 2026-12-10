@@ -28,8 +28,20 @@ function req(path: string, init: RequestInit = {}): Promise<Response> {
   return SELF.fetch(`https://server.example${path}`, init);
 }
 
+/**
+ * A listener WebSocket plus helpers that consume frames by type, ignoring
+ * frames of the other kind.
+ */
+interface Listener {
+  ws: WebSocket;
+  /** Resolve with the next text frame. */
+  nextText: () => Promise<string>;
+  /** Resolve with the next binary frame. */
+  nextFrame: () => Promise<Uint8Array>;
+}
+
 /** Open a listener WebSocket for a channel. */
-async function openListener(ctx: string, msgId: string): Promise<WebSocket> {
+async function openListener(ctx: string, msgId: string): Promise<Listener> {
   const res = await req(`/${ctx}/_vm_/msg-listen/${msgId}`, {
     headers: { Upgrade: "websocket" },
   });
@@ -39,30 +51,50 @@ async function openListener(ctx: string, msgId: string): Promise<WebSocket> {
     throw new Error("response had no webSocket");
   }
   ws.binaryType = "arraybuffer";
-  ws.accept();
-  return ws;
-}
 
-/** Resolve with the next binary frame received on `ws`. */
-function nextFrame(ws: WebSocket): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timed out")), 5000);
-    ws.addEventListener(
-      "message",
-      (ev: MessageEvent) => {
-        clearTimeout(timer);
-        const data = ev.data;
-        if (data instanceof ArrayBuffer) {
-          resolve(new Uint8Array(data));
-        } else if (data instanceof Uint8Array) {
-          resolve(data);
-        } else {
-          reject(new Error("unexpected message type"));
-        }
-      },
-      { once: true },
+  const queue: (string | Uint8Array)[] = [];
+  const waiters: (() => void)[] = [];
+  ws.addEventListener("message", (ev: MessageEvent) => {
+    const data = ev.data;
+    queue.push(
+      typeof data === "string" ? data : new Uint8Array(data as ArrayBuffer),
     );
+    for (const wake of waiters.slice()) {
+      wake();
+    }
   });
+
+  // Attach the listener before accepting so the server's immediate "req-ping"
+  // control frame is not missed.
+  ws.accept();
+
+  function take<T extends string | Uint8Array>(
+    match: (m: string | Uint8Array) => m is T,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const attempt = () => {
+        const i = queue.findIndex(match);
+        if (i < 0) {
+          return;
+        }
+        waiters.splice(waiters.indexOf(attempt), 1);
+        clearTimeout(timer);
+        resolve(queue.splice(i, 1)[0] as T);
+      };
+      const timer = setTimeout(() => {
+        waiters.splice(waiters.indexOf(attempt), 1);
+        reject(new Error("timed out"));
+      }, 5000);
+      waiters.push(attempt);
+      attempt();
+    });
+  }
+
+  return {
+    ws,
+    nextText: () => take((m): m is string => typeof m === "string"),
+    nextFrame: () => take((m): m is Uint8Array => typeof m !== "string"),
+  };
 }
 
 afterEach(async () => {
@@ -95,7 +127,7 @@ describe("message channels", () => {
     // No listener yet.
     expect(await stub.msgList()).toEqual({ msgIdList: [] });
 
-    const ws = await openListener(ctx, msgId);
+    const { ws } = await openListener(ctx, msgId);
     expect(await stub.msgList()).toEqual({ msgIdList: [msgId] });
 
     ws.close();
@@ -106,16 +138,28 @@ describe("message channels", () => {
     const stub = msgStub(ctx);
 
     const { msgId } = await stub.msgNew();
-    const ws = await openListener(ctx, msgId);
+    const listener = await openListener(ctx, msgId);
 
-    const frame = nextFrame(ws);
+    const frame = listener.nextFrame();
     await stub.msgSend({ msgId, msg: new Uint8Array([1, 2, 3]) });
 
     const decoded = Message.fromMsgpack(await frame);
     expect(decoded).toBeInstanceOf(MessageApp);
     expect(decoded.msg).toEqual(new Uint8Array([1, 2, 3]));
 
-    ws.close();
+    listener.ws.close();
+  });
+
+  it("sends a req-ping control frame on attach", async () => {
+    const ctx = uniqueCtx();
+    const stub = msgStub(ctx);
+
+    const { msgId } = await stub.msgNew();
+    const listener = await openListener(ctx, msgId);
+
+    expect(await listener.nextText()).toBe("req-ping");
+
+    listener.ws.close();
   });
 
   it("reports failure for an unknown channel", async () => {
@@ -130,7 +174,7 @@ describe("message channels", () => {
     const stub = msgStub(ctx);
 
     const { msgId } = await stub.msgNew();
-    const ws = await openListener(ctx, msgId);
+    const { ws } = await openListener(ctx, msgId);
     expect(await stub.msgList()).toEqual({ msgIdList: [msgId] });
 
     ws.close(1000, "done");
@@ -146,18 +190,18 @@ describe("message channels", () => {
     const stub = msgStub(ctx);
 
     const { msgId } = await stub.msgNew();
-    const ws = await openListener(ctx, msgId);
+    const listener = await openListener(ctx, msgId);
 
     await evictDurableObject(stub, { webSockets: "hibernate" });
 
-    const frame = nextFrame(ws);
+    const frame = listener.nextFrame();
     await stub.msgSend({ msgId, msg: new Uint8Array([9, 8, 7]) });
 
     const decoded = Message.fromMsgpack(await frame);
     expect(decoded).toBeInstanceOf(MessageApp);
     expect(decoded.msg).toEqual(new Uint8Array([9, 8, 7]));
 
-    ws.close();
+    listener.ws.close();
   });
 });
 
@@ -184,5 +228,62 @@ describe("cleanup alarm", () => {
         await instance.alarm();
       }),
     ).rejects.toThrow(/no active websockets/);
+  });
+
+  it("closes a legacy listener after the migration window", async () => {
+    const ctx = uniqueCtx();
+    const stub = msgStub(ctx);
+
+    const { msgId } = await stub.msgNew();
+    const { ws } = await openListener(ctx, msgId);
+
+    const closed = new Promise<void>((resolve) => {
+      ws.addEventListener("close", () => resolve());
+    });
+
+    await runInDurableObject(stub, async (instance, state) => {
+      for (const server of state.getWebSockets()) {
+        server.serializeAttachment({
+          msgId,
+          attachedAt: Date.now() - 6 * 60_000,
+        });
+      }
+      await instance.alarm();
+    });
+
+    await closed;
+  });
+
+  it("keeps a listener that answers req-ping", async () => {
+    const ctx = uniqueCtx();
+    const stub = msgStub(ctx);
+
+    const { msgId } = await stub.msgNew();
+    const listener = await openListener(ctx, msgId);
+
+    expect(await listener.nextText()).toBe("req-ping");
+    listener.ws.send("ping");
+
+    // Wait for the runtime to record the auto-response.
+    await vi.waitFor(async () => {
+      await runInDurableObject(stub, async (_instance, state) => {
+        const server = state.getWebSockets()[0];
+        expect(state.getWebSocketAutoResponseTimestamp(server)).not.toBeNull();
+      });
+    });
+
+    // Even with a stale attach time, the heartbeat keeps the socket alive.
+    await runInDurableObject(stub, async (instance, state) => {
+      for (const server of state.getWebSockets()) {
+        server.serializeAttachment({
+          msgId,
+          attachedAt: Date.now() - 6 * 60_000,
+        });
+      }
+      await instance.alarm();
+      expect(state.getWebSockets().length).toBe(1);
+    });
+
+    listener.ws.close();
   });
 });

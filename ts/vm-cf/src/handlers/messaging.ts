@@ -11,12 +11,28 @@ const CLEANUP_MS = 30_000;
 /**
  * Close a WebSocket that has not been heard from in this long.
  *
- * Liveness is observed through the automatic `"ping"`/`"pong"` reply: a client
- * that wants to stay connected sends an application-level `"ping"` (see
- * `MsgListener.connect({ pingIntervalMs })`). Clients that never ping are
- * treated as idle and closed after this long.
+ * Liveness is observed through the automatic `"ping"`/`"pong"` reply: the
+ * server sends an application-level `"req-ping"` and a capable client answers
+ * with `"ping"`, which the runtime auto-responds to with `"pong"` (recording a
+ * new {@link DurableObjectState.getWebSocketAutoResponseTimestamp}).
  */
 const WS_IDLE_MS = 60_000;
+
+/**
+ * Application-level control frame the server sends to ask a client for a
+ * heartbeat. A capable client answers with `"ping"`.
+ */
+const REQ_PING = "req-ping";
+
+/**
+ * Close a legacy client (one that has never answered a `"req-ping"`) after
+ * this long.
+ *
+ * Legacy clients predate the heartbeat, so they cannot be probed for liveness.
+ * They are allowed a migration window and then dropped, which bounds how long
+ * a half-open legacy socket can keep the Durable Object alive.
+ */
+const LEGACY_IDLE_MS = 5 * 60_000;
 
 /**
  * Drop a channel created by `msgNew` that never had a listener attach.
@@ -236,6 +252,10 @@ export class Msg extends DurableObject<Env> {
     }
     channel.queue = [];
 
+    // Ask for a heartbeat right away so liveness is established before the
+    // first cleanup alarm runs.
+    this.#probe(server);
+
     await this.#ensureAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -303,19 +323,38 @@ export class Msg extends DurableObject<Env> {
 
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as Attachment | null;
-      const last =
-        this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ??
-        attachment?.attachedAt ??
-        now;
+      const attachedAt = attachment?.attachedAt ?? now;
+      const autoResponse =
+        this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? null;
 
-      if (now - last > WS_IDLE_MS) {
+      if (autoResponse === null) {
+        // The client has never answered a "req-ping". Keep it for a bounded
+        // migration window (it may be a slow or legacy client), then drop it.
+        if (now - attachedAt > LEGACY_IDLE_MS) {
+          this.#forget(ws);
+          try {
+            ws.close(1001, "legacy idle");
+          } catch {
+            // Already closed.
+          }
+        } else {
+          this.#probe(ws);
+        }
+        continue;
+      }
+
+      if (now - autoResponse > WS_IDLE_MS) {
         this.#forget(ws);
         try {
           ws.close(1001, "idle");
         } catch {
           // Already closed.
         }
+        continue;
       }
+
+      // Still alive: refresh the heartbeat for the next tick.
+      this.#probe(ws);
     }
 
     for (const [msgId, channel] of this.#channels) {
@@ -342,6 +381,23 @@ export class Msg extends DurableObject<Env> {
     }
 
     this.ctx.abort("no active websockets", { retryAlarm: false });
+  }
+
+  /**
+   * Ask a client for a heartbeat by sending `"req-ping"`.
+   *
+   * A capable client answers with `"ping"`, which the runtime auto-responds to
+   * with `"pong"` and records a fresh
+   * {@link DurableObjectState.getWebSocketAutoResponseTimestamp}. Clients that
+   * do not understand the frame simply ignore it (text frames are control
+   * frames).
+   */
+  #probe(ws: WebSocket): void {
+    try {
+      ws.send(REQ_PING);
+    } catch {
+      // The close handler will clean up.
+    }
   }
 
   /**
