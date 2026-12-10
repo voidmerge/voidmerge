@@ -1,4 +1,5 @@
 import { bindings, defineConfig, exports } from "cf/config";
+import { DB_CTX_ID } from "./ids.js";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 export default defineConfig({
@@ -16,7 +17,7 @@ export default defineConfig({
     env: {
       DB_CTX: bindings.d1({
         name: "db-ctx",
-        id: "b50dbcfc-edb6-4558-9649-d5decbb5c76a",
+        id: DB_CTX_ID,
       }),
       LOADER: bindings.workerLoader(),
       MSG: bindings.durableObject({ worker: "vm-cf", exportName: "Msg" }),

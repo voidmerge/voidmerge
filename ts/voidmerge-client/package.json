@@ -16,6 +16,10 @@
     "./vm-node-test-server": {
       "types": "./dist/vm-node-test-server.d.ts",
       "import": "./dist/vm-node-test-server.js"
+    },
+    "./vm-cf-test-server": {
+      "types": "./dist/vm-cf-test-server.d.ts",
+      "import": "./dist/vm-cf-test-server.js"
     }
   },
   "type": "module",

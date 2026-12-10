@@ -1,4 +1,8 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseObjMeta } from "@voidmerge/voidmerge-types";
 import {
   ctxConfig,
@@ -8,6 +12,7 @@ import {
   objList,
   objPut,
 } from "@voidmerge/voidmerge-client";
+import { VmCfTestServer } from "@voidmerge/voidmerge-client/vm-cf-test-server";
 
 /**
  * Split a comma-delimited option/environment value into a list, mirroring the
@@ -216,4 +221,107 @@ export async function runObjPut(opts: {
     data,
   });
   process.stderr.write(`#vm#meta#${meta}#\n`);
+}
+
+/**
+ * Run a local test server and block until it is stopped.
+ *
+ * Both targets create sysadmin token `test` and context `test`, matching the
+ * Rust `vm test` command.
+ */
+export async function runTest(opts: {
+  target: "cf" | "rust";
+  codeFile: string;
+  codeEnv?: string;
+  httpAddr?: string;
+  watchCode?: boolean;
+}): Promise<void> {
+  if (opts.target === "cf") {
+    await runCfTest(opts);
+  } else if (opts.target === "rust") {
+    await runRustTest(opts);
+  } else {
+    throw new Error(`unknown test target: ${String(opts.target)}`);
+  }
+}
+
+async function runCfTest(opts: {
+  codeFile: string;
+  codeEnv?: string;
+  httpAddr?: string;
+  watchCode?: boolean;
+}): Promise<void> {
+  const server = await VmCfTestServer.spawn(opts.codeFile, {
+    codeEnvFile: opts.codeEnv,
+    httpAddr: opts.httpAddr,
+    watchCode: Boolean(opts.watchCode),
+    forwardOutput: true,
+  });
+
+  try {
+    await waitForShutdown(server.wait());
+  } finally {
+    await server.kill();
+  }
+}
+
+async function runRustTest(opts: {
+  codeFile: string;
+  codeEnv?: string;
+  httpAddr?: string;
+}): Promise<void> {
+  const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  const manifest = join(repoRoot, "rs", "voidmerge", "Cargo.toml");
+  if (!existsSync(manifest)) {
+    throw new Error(
+      "the rust test target requires the voidmerge source tree " +
+        `(missing ${manifest}); use --target cf instead`,
+    );
+  }
+
+  const args = ["run", "--manifest-path", manifest, "--", "test"];
+  if (opts.httpAddr) {
+    args.push("--http-addr", opts.httpAddr);
+  }
+  args.push("--code-file", opts.codeFile);
+  if (opts.codeEnv) {
+    args.push("--code-env", opts.codeEnv);
+  }
+
+  const proc = spawn("cargo", args, { stdio: "inherit" });
+
+  await new Promise<void>((resolve, reject) => {
+    proc.once("error", reject);
+    proc.once("exit", (code, signal) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`rust test server exited with ${code ?? signal}`));
+      }
+    });
+  });
+}
+
+const TEST_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+/** Resolve when a shutdown signal arrives or the server exits. */
+function waitForShutdown(serverExit: Promise<void>): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) {
+        return;
+      }
+      done = true;
+      for (const sig of TEST_SIGNALS) {
+        process.off(sig, finish);
+      }
+      resolve();
+    };
+
+    for (const sig of TEST_SIGNALS) {
+      process.on(sig, finish);
+    }
+    void serverExit.then(finish);
+  });
 }
