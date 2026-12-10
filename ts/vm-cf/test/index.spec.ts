@@ -83,16 +83,11 @@ describe("object store", () => {
   ];
 
   for (const [path, init] of routes) {
-    it(`${init.method ?? "GET"} ${path} is stubbed once authorized`, async () => {
-      const res = await req(path, { ...init, headers: AUTH });
-      expect(res.status).toBe(501);
+    it(`${init.method ?? "GET"} ${path} requires a bearer token`, async () => {
+      const res = await req(path, init);
+      expect(res.status).toBe(401);
     });
   }
-
-  it("requires a bearer token", async () => {
-    const res = await req("/my-ctx/_vm_/obj-list");
-    expect(res.status).toBe(401);
-  });
 });
 
 describe("messaging", () => {
@@ -117,7 +112,7 @@ describe("functions", () => {
 
   it("does not swallow reserved _vm_ routes", async () => {
     const res = await req("/my-ctx/_vm_/obj-list", { headers: AUTH });
-    expect(res.status).toBe(501);
+    expect(res.status).toBe(200);
     // Sanity: without a token the reserved route's auth still applies, which a
     // function catch-all would not do.
     const denied = await req("/my-ctx/_vm_/obj-list");

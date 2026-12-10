@@ -35,6 +35,20 @@ export function nowSecs(): number {
   return lastNow;
 }
 
+/**
+ * Check for safe characters in contexts, paths, and tokens.
+ *
+ * Mirrors `safe_str` (`rs/voidmerge/src/lib.rs`): only `[a-zA-Z0-9-_.~]` are
+ * allowed (an empty string is permitted). Throws a 400 otherwise.
+ */
+export function safeStr(s: string): void {
+  if (!/^[a-zA-Z0-9._~-]*$/.test(s)) {
+    throw badRequest(
+      "Invalid string (can only contain [a-z], [A-Z], [0-9], '-', '_', '.', and '~')",
+    );
+  }
+}
+
 function base64UrlNoPad(bytes: Uint8Array): string {
   let bin = "";
   for (const b of bytes) {
