@@ -49,7 +49,7 @@ export function safeStr(s: string): void {
   }
 }
 
-function base64UrlNoPad(bytes: Uint8Array): string {
+export function base64UrlNoPad(bytes: Uint8Array): string {
   let bin = "";
   for (const b of bytes) {
     bin += String.fromCharCode(b);

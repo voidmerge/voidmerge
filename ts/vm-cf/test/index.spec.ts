@@ -117,9 +117,9 @@ describe("object store", () => {
 });
 
 describe("messaging", () => {
-  it("GET /:ctx/_vm_/msg-listen/:msg_id is stubbed", async () => {
+  it("GET /:ctx/_vm_/msg-listen/:msg_id requires a WebSocket upgrade", async () => {
     const res = await req("/my-ctx/_vm_/msg-listen/chan-1");
-    expect(res.status).toBe(501);
+    expect(res.status).toBe(426);
   });
 });
 

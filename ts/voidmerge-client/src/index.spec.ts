@@ -5,6 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { jest } from "@jest/globals";
 import { VmNodeTestServer } from "./vm-node-test-server.js";
 import * as VM from "./index.js";
 
@@ -202,5 +203,88 @@ describe("voidmerge-client connection handling", () => {
     await VM.health(url);
     await new Promise((res) => setTimeout(res, 150));
     await VM.health(url);
+  });
+});
+
+describe("MsgListener heartbeat", () => {
+  class FakeWebSocket {
+    static instances: FakeWebSocket[] = [];
+
+    onopen: (() => void) | null = null;
+    onclose: ((evt: any) => void) | null = null;
+    onerror: ((evt: any) => void) | null = null;
+    onmessage: ((evt: any) => void) | null = null;
+    binaryType = "";
+    readonly sent: string[] = [];
+
+    constructor(public readonly url: URL | string) {
+      FakeWebSocket.instances.push(this);
+    }
+
+    send(data: string): void {
+      this.sent.push(data);
+    }
+
+    close(): void {
+      // no-op
+    }
+
+    open(): void {
+      this.onopen?.();
+    }
+  }
+
+  const realWebSocket = globalThis.WebSocket;
+
+  /** Open a listener against a fresh fake WebSocket. */
+  async function connectListener(
+    pingIntervalMs?: number,
+  ): Promise<VM.MsgListener> {
+    FakeWebSocket.instances = [];
+    const promise = VM.MsgListener.connect({
+      url: "http://127.0.0.1:1",
+      ctx: "test",
+      msgId: "id",
+      handler: () => {},
+      pingIntervalMs,
+    });
+    FakeWebSocket.instances[0].open();
+    return await promise;
+  }
+
+  beforeEach(() => {
+    (globalThis as any).WebSocket = FakeWebSocket;
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    (globalThis as any).WebSocket = realWebSocket;
+    jest.useRealTimers();
+  });
+
+  it("does not send a heartbeat by default", async () => {
+    const listener = await connectListener();
+
+    jest.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances[0].sent).toEqual([]);
+
+    await listener.close();
+  });
+
+  it("sends a heartbeat when pingIntervalMs is set", async () => {
+    const listener = await connectListener(1_000);
+
+    jest.advanceTimersByTime(3_500);
+    expect(FakeWebSocket.instances[0].sent).toEqual(["ping", "ping", "ping"]);
+
+    await listener.close();
+  });
+
+  it("stops the heartbeat on close", async () => {
+    const listener = await connectListener(1_000);
+    await listener.close();
+
+    jest.advanceTimersByTime(3_500);
+    expect(FakeWebSocket.instances[0].sent).toEqual([]);
   });
 });

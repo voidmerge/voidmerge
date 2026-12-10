@@ -1,6 +1,7 @@
 import { formatObjMeta, parseObjMeta } from "@voidmerge/voidmerge-types";
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { badRequest, internalServerError } from "./errors.js";
+import { badRequest, internalServerError, notFound } from "./errors.js";
+import type { Msg } from "./handlers/messaging.js";
 import {
   nowSecs,
   objGet,
@@ -139,23 +140,44 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
   }
 
   /**
-   * Not yet implemented: messaging is still a stub in `handlers/messaging.ts`.
+   * The context's message Durable Object stub.
+   *
+   * Channels are scoped to the context, so every operation routes to the same
+   * per-context instance as the `msg-listen` WebSocket handler.
    */
-  async msgNew(): Promise<never> {
-    throw internalServerError("msgNew not implemented");
+  #msg(): DurableObjectStub<Msg> {
+    // The `MSG` binding references the worker by name, so the generated `Env`
+    // type is the untyped `DurableObjectNamespace`; apply the `Msg` RPC shape.
+    const ns = this.env.MSG as unknown as DurableObjectNamespace<Msg>;
+    return ns.getByName(this.#ctx());
   }
 
   /**
-   * Not yet implemented: messaging is still a stub in `handlers/messaging.ts`.
+   * Create a new message channel in this context.
    */
-  async msgList(): Promise<never> {
-    throw internalServerError("msgList not implemented");
+  async msgNew(): Promise<{ msgId: string }> {
+    return await this.#msg().msgNew();
   }
 
   /**
-   * Not yet implemented: messaging is still a stub in `handlers/messaging.ts`.
+   * List the context's message channels that have an attached listener.
    */
-  async msgSend(_input: { msgId: string; msg: Uint8Array }): Promise<never> {
-    throw internalServerError("msgSend not implemented");
+  async msgList(): Promise<{ msgIdList: string[] }> {
+    return await this.#msg().msgList();
+  }
+
+  /**
+   * Send an application message over a channel.
+   *
+   * Mirrors `op_msg_send`: the message is wrapped as a `Message::App` and
+   * delivered to the channel's listener. A channel that is unknown or already
+   * closed is a 404.
+   */
+  async msgSend(input: { msgId: string; msg: Uint8Array }): Promise<void> {
+    safeStr(input.msgId);
+    const sent = await this.#msg().msgSend(input);
+    if (!sent) {
+      throw notFound("msg channel closed");
+    }
   }
 }
