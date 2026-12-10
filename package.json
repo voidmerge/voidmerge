@@ -42,6 +42,7 @@
     "doc-open": "npm run doc && xdg-open docs/index.html",
     "jest": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
     "lint": "prettier . --write && prettier . --check",
-    "test": "npm run lint && npm run build && npm run jest"
+    "test:vm-cf": "npm run typecheck -w @voidmerge/vm-cf && npm test -w @voidmerge/vm-cf",
+    "test": "npm run lint && npm run build && npm run jest && npm run test:vm-cf"
   }
 }
