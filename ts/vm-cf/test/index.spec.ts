@@ -1,7 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 
-const AUTH = { Authorization: "Bearer stub-token" };
+const AUTH = { Authorization: "Bearer test" };
 const ORIGIN = "https://client.example";
 
 /** Issue a request through the worker. */
@@ -47,6 +47,20 @@ describe("admin", () => {
   it("PUT /ctx-setup rejects a malformed body once authorized", async () => {
     const res = await req("/ctx-setup", { method: "PUT", headers: AUTH });
     expect(res.status).toBe(400);
+  });
+
+  it("rejects a non-sysadmin token on a sysadmin route", async () => {
+    const res = await req("/_vm_/obj-backup-full", {
+      headers: { Authorization: "Bearer nope" },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("accepts any configured sysadmin token, trimming whitespace", async () => {
+    const res = await req("/_vm_/obj-backup-full", {
+      headers: { Authorization: "Bearer second-admin" },
+    });
+    expect(res.status).toBe(501);
   });
 
   it("PUT /:ctx/_vm_/config rejects a malformed body once authorized", async () => {

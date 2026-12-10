@@ -19,6 +19,10 @@ export default defineConfig({
         name: "db-ctx",
         id: DB_CTX_ID,
       }),
+      // Comma-delimited sysadmin tokens, mirroring the Rust server's
+      // `VM_SYS_ADMIN_TOKENS`. Locally set it in `.dev.vars`; when deployed,
+      // set it as a secret (its value is supplied outside the config).
+      VM_SYS_ADMIN_TOKENS: bindings.secret(),
       LOADER: bindings.workerLoader(),
       MSG: bindings.durableObject({ worker: "vm-cf", exportName: "Msg" }),
       R2_OBJ: bindings.r2({ name: "vm-obj" }),

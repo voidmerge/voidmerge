@@ -3,7 +3,7 @@ import { SELF } from "cloudflare:test";
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
 
-const AUTH = { Authorization: "Bearer stub-token" };
+const AUTH = { Authorization: "Bearer test" };
 const CTX = "fn-ctx";
 
 /**

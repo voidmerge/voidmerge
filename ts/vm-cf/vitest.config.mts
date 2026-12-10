@@ -15,7 +15,12 @@ export default defineConfig(async () => {
       cloudflareTest({
         config: true,
         miniflare: {
-          bindings: { TEST_MIGRATIONS: migrations },
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            // Provide the secret declared in `cloudflare.config.ts`. A
+            // `miniflare` binding replaces the same-named config binding.
+            VM_SYS_ADMIN_TOKENS: "test, second-admin ",
+          },
         },
       }),
     ],

@@ -156,6 +156,9 @@ export class VmCfTestServer {
     const persistDir =
       configuredPersist ?? (await mkdtemp(join(tmpdir(), "vm-cf-test-")));
 
+    const ctx = opts.ctx ?? "test";
+    const token = opts.token ?? "test";
+
     const proc = spawn(
       process.execPath,
       [script, "--port", String(port), "--strictPort", "--host", bind.host],
@@ -167,6 +170,9 @@ export class VmCfTestServer {
           ...env,
           CI: "1",
           VM_CF_PERSIST: persistDir,
+          // The worker validates sysadmin requests against this secret; the
+          // same token is used to create/configure the test context below.
+          VM_SYS_ADMIN_TOKENS: token,
         },
       },
     );
@@ -189,9 +195,6 @@ export class VmCfTestServer {
         exitErr = new Error(`vm-cf dev exited with code ${code}`);
       }
     });
-
-    const ctx = opts.ctx ?? "test";
-    const token = opts.token ?? "test";
 
     try {
       await waitForHealth(

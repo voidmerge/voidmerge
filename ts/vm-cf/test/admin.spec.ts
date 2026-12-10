@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { getCtxConfig, getCtxSetup } from "../src/ctx-store.js";
 import type { ObjStore } from "../src/obj-store.js";
 
-const AUTH = { Authorization: "Bearer stub-token" };
+const AUTH = { Authorization: "Bearer test" };
 const CTX = "my-ctx";
 
 const store: ObjStore = { db: env.DB_CTX, bucket: env.R2_OBJ };
@@ -63,6 +63,13 @@ beforeEach(async () => {
 describe("PUT /ctx-setup", () => {
   it("requires a bearer token", async () => {
     const res = await putSetup(new CtxSetup({ c: CTX }), {});
+    expect(res.status).toBe(401);
+  });
+
+  it("rejects an invalid sysadmin token", async () => {
+    const res = await putSetup(new CtxSetup({ c: CTX }), {
+      Authorization: "Bearer wrong-token",
+    });
     expect(res.status).toBe(401);
   });
 
