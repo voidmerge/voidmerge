@@ -247,4 +247,16 @@ describe("meters", () => {
 
     expect(await meterValue("egress_byte")).toBe(7);
   });
+
+  it("arms the alarm no later than the report cadence", async () => {
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    const alarm = await runInDurableObject(stub, async (instance, doState) => {
+      await instance.tick(T0);
+      return doState.storage.getAlarm();
+    });
+
+    expect(alarm).not.toBeNull();
+    // `getAlarm()` is epoch milliseconds; the delay must not exceed 300s.
+    expect((alarm as number) / 1000 - T0).toBeLessThanOrEqual(300);
+  });
 });

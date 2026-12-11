@@ -510,10 +510,15 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   /**
-   * Arm the single alarm for the next needed cron or prune time.
+   * Arm the single alarm for the next needed cron, prune, or meter-report time.
+   *
+   * The deadline is capped at {@link REPORT_SECS}, so a meter report is never
+   * delayed past its cadence even if {@link REFRESH_SECS} or a context's cron
+   * interval is larger.
    */
   async #arm(now: number): Promise<void> {
-    let next = now + REFRESH_SECS;
+    // Cap the base at the report cadence, not just the refresh cadence.
+    let next = now + Math.min(REFRESH_SECS, REPORT_SECS);
 
     const ivs = await this.#entries(IV);
     for (const [key, value] of ivs) {
@@ -535,6 +540,15 @@ export class Scheduler extends DurableObject<Env> {
     const pruneDue = lastPrune + PRUNE_SECS;
     if (pruneDue < next) {
       next = pruneDue;
+    }
+
+    // Schedule a due (or overdue) meter report.
+    const lastReportRaw = await this.ctx.storage.get<number>(LAST_REPORT);
+    const lastReport = typeof lastReportRaw === "number" ? lastReportRaw : 0;
+    const reportDue =
+      lastReport > 0 ? lastReport + REPORT_SECS : now + REPORT_SECS;
+    if (reportDue < next) {
+      next = reportDue;
     }
 
     await this.ctx.storage.setAlarm(Math.max(next, now + 1) * 1000);
