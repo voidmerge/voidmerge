@@ -2,7 +2,8 @@ import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import type { Context } from "hono";
 import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
 import { setCtxConfig, setCtxSetup } from "../ctx-store.js";
-import { badRequest, notImplemented } from "../errors.js";
+import { badRequest, notFound, notImplemented } from "../errors.js";
+import { validateStripeConfig, type StripeUsageConfig } from "../meter.js";
 import { safeStr, type ObjStore } from "../obj-store.js";
 import { SCHEDULER_NAME } from "../scheduler.js";
 import type { App } from "../types.js";
@@ -31,10 +32,14 @@ function store(c: Context<{ Bindings: Env }>): ObjStore {
  */
 function scheduler(c: Context<{ Bindings: Env }>): {
   invalidate(ctx: string): Promise<void>;
+  getStripeConfig(): Promise<StripeUsageConfig | null>;
+  setStripeConfig(config: StripeUsageConfig): Promise<void>;
 } {
   const ns = c.env.CRON as unknown as DurableObjectNamespace;
   return ns.getByName(SCHEDULER_NAME) as unknown as {
     invalidate(ctx: string): Promise<void>;
+    getStripeConfig(): Promise<StripeUsageConfig | null>;
+    setStripeConfig(config: StripeUsageConfig): Promise<void>;
   };
 }
 
@@ -99,6 +104,8 @@ function checkCtxConfig(config: CtxConfig): void {
  * - `PUT /:ctx/_vm_/config`        (ctxadmin)
  * - `GET /_vm_/obj-backup-full[/]` (sysadmin)
  * - `GET /_vm_/obj-restore-full[/]`(sysadmin)
+ * - `GET /_vm_/stripe-config`      (sysadmin)
+ * - `PUT /_vm_/stripe-config`      (sysadmin)
  */
 export function registerAdmin(app: App): void {
   app.put("/ctx-setup", async (c) => {
@@ -153,5 +160,30 @@ export function registerAdmin(app: App): void {
   app.get("/_vm_/obj-restore-full/", (c) => {
     requireSysAdmin(c);
     return notImplemented(c);
+  });
+
+  app.get("/_vm_/stripe-config", async (c) => {
+    requireSysAdmin(c);
+    const config = await scheduler(c).getStripeConfig();
+    if (config === null) {
+      throw notFound("no stripe config");
+    }
+    return c.json(config);
+  });
+
+  app.put("/_vm_/stripe-config", async (c) => {
+    requireSysAdmin(c);
+
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw badRequest("invalid stripe config");
+    }
+
+    const config = validateStripeConfig(raw);
+    await scheduler(c).setStripeConfig(config);
+
+    return c.text("Ok");
   });
 }

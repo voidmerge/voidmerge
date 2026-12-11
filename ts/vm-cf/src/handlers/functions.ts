@@ -1,7 +1,7 @@
 import type { Context } from "hono";
 import { getCtxConfig, getCtxSetup } from "../ctx-store.js";
 import { notFound } from "../errors.js";
-import { runFn } from "../fn-runner.js";
+import { DEFAULT_HEAP_BYTES, runFn } from "../fn-runner.js";
 import type { ObjStore } from "../obj-store.js";
 import type { App } from "../types.js";
 
@@ -64,6 +64,8 @@ async function handleFn(
     ctx,
     config,
     timeoutSecs,
+    heapBytes: setup?.h ?? DEFAULT_HEAP_BYTES,
+    waitUntil: (promise) => c.executionCtx.waitUntil(promise),
     method: c.req.method,
     path,
     headers: headerRecord(c.req.raw.headers),

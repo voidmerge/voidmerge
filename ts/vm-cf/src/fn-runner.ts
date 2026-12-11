@@ -1,5 +1,6 @@
 import type { CtxConfig } from "@voidmerge/voidmerge-types";
 import { internalServerError } from "./errors.js";
+import { recordMeter } from "./meter.js";
 
 /**
  * Compatibility date used for dynamically loaded workers.
@@ -9,6 +10,13 @@ import { internalServerError } from "./errors.js";
  * require a recent enough date.
  */
 const COMPATIBILITY_DATE = "2026-12-07";
+
+/**
+ * Fallback max heap, in bytes, for contexts with no stored setup.
+ *
+ * Mirrors the `CtxSetup` default (`33554432`, i.e. 32 MiB).
+ */
+export const DEFAULT_HEAP_BYTES = 33554432;
 
 /**
  * Maximum number of sub-requests a context invocation may make.
@@ -164,6 +172,13 @@ export interface SandboxInput {
   config: CtxConfig;
   /** The context's function timeout, in seconds. */
   timeoutSecs: number;
+  /** The context's max heap in bytes, used to meter `fn_mib_milli`. */
+  heapBytes: number;
+  /**
+   * Optional `waitUntil`, used to keep fire-and-forget meter updates alive
+   * after the response is returned.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 /**
@@ -313,7 +328,7 @@ function toResponse(raw: unknown): Response {
  * context's code environment.
  */
 async function invoke(input: SandboxInput, req: unknown): Promise<unknown> {
-  const { env, ops, ctx, config, timeoutSecs } = input;
+  const { env, ops, ctx, config, timeoutSecs, heapBytes } = input;
 
   const name = await cacheKey(ctx, config, timeoutSecs);
   const worker = env.LOADER.get(name, () =>
@@ -321,7 +336,25 @@ async function invoke(input: SandboxInput, req: unknown): Promise<unknown> {
   );
 
   const entry = worker.getEntrypoint("Code") as unknown as CodeEntrypoint;
-  return await entry.invoke(req);
+
+  const start = performance.now();
+  const raw = await entry.invoke(req);
+
+  // Meter function memory * duration, mirroring `JsExecMeter` (`js.rs`): the
+  // heap is charged for at least 100ms. This wraps every exec kind.
+  const elapsed = performance.now() - start;
+  const ms = elapsed < 100 ? 100 : elapsed;
+  const meterPromise = recordMeter(
+    env,
+    ctx,
+    "fn_mib_milli",
+    Math.floor((heapBytes * ms) / 1048576),
+  );
+  if (meterPromise) {
+    input.waitUntil?.(meterPromise);
+  }
+
+  return raw;
 }
 
 /**
@@ -336,6 +369,36 @@ export async function runFn(input: RunFnInput): Promise<Response> {
     body,
     headers,
   });
+
+  // Meter egress: response body + header name/value bytes, mirroring
+  // `Server::fn_req` (`server.rs`).
+  if (raw !== null && typeof raw === "object") {
+    const result = raw as {
+      type?: unknown;
+      body?: unknown;
+      headers?: unknown;
+    };
+    if (result.type === "fnResOk") {
+      let egress = responseBody(result.body).byteLength;
+      if (result.headers !== null && typeof result.headers === "object") {
+        for (const [key, value] of Object.entries(result.headers)) {
+          if (typeof value === "string") {
+            egress += key.length + value.length;
+          }
+        }
+      }
+      const meterPromise = recordMeter(
+        input.env,
+        input.ctx,
+        "egress_byte",
+        egress,
+      );
+      if (meterPromise) {
+        input.waitUntil?.(meterPromise);
+      }
+    }
+  }
+
   return toResponse(raw);
 }
 

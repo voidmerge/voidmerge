@@ -332,6 +332,61 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  "/_vm_/stripe-config":
+    get:
+      tags: [admin]
+      operationId: stripeConfigGet
+      summary: Get the Stripe usage reporting configuration (sysadmin)
+      description: |
+        Return the Stripe usage reporting configuration. Requires a sysadmin
+        token. Responds `404` when no configuration is set.
+
+        The configuration holds secret Stripe API tokens verbatim, so this
+        endpoint is restricted to sysadmins.
+
+        This endpoint is served by the `vm-cf` worker only.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The current Stripe usage reporting configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripeUsageConfig"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    put:
+      tags: [admin]
+      operationId: stripeConfigPut
+      summary: Set the Stripe usage reporting configuration (sysadmin)
+      description: |
+        Store the Stripe usage reporting configuration, replacing any previous
+        value. Requires a sysadmin token.
+
+        This endpoint is served by the `vm-cf` worker only.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripeUsageConfig"
+      responses:
+        "200":
+          $ref: "#/components/responses/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   "/{ctx}/_vm_/msg-listen/{msg_id}":
     get:
       tags: [messaging]
@@ -769,3 +824,71 @@ components:
         - type
         - msgId
         - msg
+
+    StripeUsageConfig:
+      type: object
+      description: |
+        the Stripe usage reporting configuration. Its shape mirrors the Rust
+        server's `stripe-usage-config.json`. The configuration is fetched by
+        the scheduler every five minutes and, when set, the accumulated
+        per-context meters are reported to Stripe.
+
+        This schema is used by the `vm-cf` worker only.
+      properties:
+        stripeVersion:
+          type: string
+          description: The `Stripe-Version` header value.
+        urlSession:
+          type: string
+          format: uri
+          description: The meter event session endpoint.
+        urlEvent:
+          type: string
+          format: uri
+          description: The meter event stream endpoint.
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/StripeToken"
+      required:
+        - stripeVersion
+        - urlSession
+        - urlEvent
+        - tokens
+
+    StripeToken:
+      type: object
+      description: A Stripe secret token plus its customer mapping.
+      properties:
+        token:
+          type: string
+          description: The Stripe secret API token (`sk_...`).
+        requireLive:
+          type: boolean
+          description: |
+            When true, refuse a session whose response reports `livemode` as
+            false.
+        customers:
+          type: array
+          items:
+            $ref: "#/components/schemas/StripeCustomer"
+      required:
+        - token
+        - requireLive
+        - customers
+
+    StripeCustomer:
+      type: object
+      description: A Stripe customer and the contexts billed to it.
+      properties:
+        customer:
+          type: string
+          description: The Stripe customer id (for example `cus_...`).
+        contexts:
+          type: array
+          items:
+            type: string
+          description: The contexts whose usage is reported for this customer.
+      required:
+        - customer
+        - contexts

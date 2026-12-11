@@ -7,6 +7,7 @@ import type { Context } from "hono";
 import { requireCtxAdmin } from "../auth.js";
 import { putCtxObject } from "../ctx-obj.js";
 import { badRequest } from "../errors.js";
+import { recordMeter } from "../meter.js";
 import { objGet, objList, type ObjStore } from "../obj-store.js";
 import type { App } from "../types.js";
 
@@ -93,10 +94,19 @@ async function handleList(
   appPathPrefix: string,
 ): Promise<Response> {
   const { createdGt, limit } = listQuery(c);
-  const ctx = c.req.param("ctx");
+  const ctx = c.req.param("ctx") ?? "";
   const prefix = `c/${ctx}/${appPathPrefix}`;
 
   const metaList = await objList(store(c), prefix, createdGt, limit);
+
+  // Meter egress: the sum of the returned meta path lengths, mirroring
+  // `Server::obj_list` (`server.rs`).
+  const metaBytes = metaList.reduce((sum, meta) => sum + meta.length, 0);
+  const meterPromise = recordMeter(c.env, ctx, "egress_byte", metaBytes);
+  if (meterPromise) {
+    c.executionCtx.waitUntil(meterPromise);
+  }
+
   return c.body(toBody(new ObjListResponse({ metaList }).toMsgpack()), 200, {
     "Content-Type": MSGPACK,
   });
@@ -143,6 +153,19 @@ export function registerObjectStore(app: App): void {
     });
 
     const { meta, data } = await objGet(store(c), lookup);
+
+    // Meter egress: the stored meta + payload bytes, mirroring
+    // `Server::obj_get` (`server.rs`).
+    const meterPromise = recordMeter(
+      c.env,
+      ctx,
+      "egress_byte",
+      meta.length + data.length,
+    );
+    if (meterPromise) {
+      c.executionCtx.waitUntil(meterPromise);
+    }
+
     return c.body(toBody(new ObjGetResponse({ meta, data }).toMsgpack()), 200, {
       "Content-Type": MSGPACK,
     });

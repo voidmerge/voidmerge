@@ -1,9 +1,11 @@
 import { env } from "cloudflare:workers";
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
 import { getCtxConfig, getCtxSetup } from "../src/ctx-store.js";
+import type { StripeUsageConfig } from "../src/meter.js";
 import type { ObjStore } from "../src/obj-store.js";
+import { SCHEDULER_NAME } from "../src/scheduler.js";
 
 const AUTH = { Authorization: "Bearer test" };
 const CTX = "my-ctx";
@@ -212,5 +214,105 @@ describe("PUT /:ctx/_vm_/config", () => {
 
     expect(await getCtxConfig(store, CTX)).toEqual(config);
     expect(await getCtxConfig(store, "other-ctx")).toBeNull();
+  });
+});
+
+const STRIPE: StripeUsageConfig = {
+  stripeVersion: "2025-11-17.clover",
+  urlSession: "https://api.stripe.test/v2/billing/meter_event_session",
+  urlEvent: "https://meter-events.stripe.test/v2/billing/meter_event_stream",
+  tokens: [
+    {
+      token: "sk_test_123",
+      requireLive: false,
+      customers: [{ customer: "cus_1", contexts: [CTX] }],
+    },
+  ],
+};
+
+/** Delete the stored stripe config from the scheduler Durable Object. */
+async function clearStripeConfig(): Promise<void> {
+  await runInDurableObject(
+    env.CRON.getByName(SCHEDULER_NAME),
+    async (_instance, doState) => {
+      await doState.storage.delete("stripeConfig");
+    },
+  );
+}
+
+describe("/_vm_/stripe-config", () => {
+  beforeEach(clearStripeConfig);
+
+  it("requires a bearer token on GET", async () => {
+    const res = await req("/_vm_/stripe-config");
+    expect(res.status).toBe(401);
+  });
+
+  it("rejects an invalid sysadmin token on GET", async () => {
+    const res = await req("/_vm_/stripe-config", {
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("requires a bearer token on PUT", async () => {
+    const res = await req("/_vm_/stripe-config", {
+      method: "PUT",
+      body: JSON.stringify(STRIPE),
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("returns 404 when no config is set", async () => {
+    const res = await req("/_vm_/stripe-config", { headers: AUTH });
+    expect(res.status).toBe(404);
+  });
+
+  it("stores and returns the config verbatim", async () => {
+    const put = await req("/_vm_/stripe-config", {
+      method: "PUT",
+      headers: { ...AUTH, "Content-Type": "application/json" },
+      body: JSON.stringify(STRIPE),
+    });
+    expect(put.status).toBe(200);
+    expect(await put.text()).toBe("Ok");
+
+    const get = await req("/_vm_/stripe-config", { headers: AUTH });
+    expect(get.status).toBe(200);
+    expect(await get.json()).toEqual(STRIPE);
+  });
+
+  it("replaces an existing config", async () => {
+    const put = (body: unknown) =>
+      req("/_vm_/stripe-config", {
+        method: "PUT",
+        headers: { ...AUTH, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    await put(STRIPE);
+    const updated = { ...STRIPE, stripeVersion: "2026-01-01" };
+    expect((await put(updated)).status).toBe(200);
+
+    const get = await req("/_vm_/stripe-config", { headers: AUTH });
+    expect(await get.json()).toEqual(updated);
+  });
+
+  it("rejects a malformed config", async () => {
+    const res = await req("/_vm_/stripe-config", {
+      method: "PUT",
+      headers: { ...AUTH, "Content-Type": "application/json" },
+      body: JSON.stringify({ stripeVersion: 1 }),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects invalid JSON", async () => {
+    const res = await req("/_vm_/stripe-config", {
+      method: "PUT",
+      headers: { ...AUTH, "Content-Type": "application/json" },
+      body: "not json",
+    });
+    expect(res.status).toBe(400);
   });
 });

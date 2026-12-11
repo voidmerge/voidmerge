@@ -1,7 +1,7 @@
 import { CtxConfig, parseObjMeta } from "@voidmerge/voidmerge-types";
 import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
 import { badRequest, internalServerError } from "./errors.js";
-import { runObjCheck } from "./fn-runner.js";
+import { DEFAULT_HEAP_BYTES, runObjCheck } from "./fn-runner.js";
 import { nowSecs, objPut, safeStr, type ObjStore } from "./obj-store.js";
 
 /**
@@ -89,6 +89,7 @@ export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
     ctx,
     config: ctxConfig,
     timeoutSecs: setup?.t ?? 10.0,
+    heapBytes: setup?.h ?? DEFAULT_HEAP_BYTES,
     meta,
     data,
   });

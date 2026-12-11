@@ -171,3 +171,80 @@ describe("scheduler", () => {
     expect(await env.R2_OBJ.get("obj/stale")).toBeNull();
   });
 });
+
+describe("meters", () => {
+  /**
+   * A far-future timestamp (seconds). Tests pass fake `now` values to
+   * `tick`; using one far in the future keeps the alarm it arms in the future
+   * (a past alarm fires immediately and re-runs the tick with the real clock).
+   */
+  const T0 = 5_000_000_000;
+
+  /** Read an accumulated meter value from scheduler storage. */
+  async function meterValue(meter: string): Promise<number | undefined> {
+    return await runInDurableObject(
+      env.CRON.getByName(SCHEDULER_NAME),
+      (_instance, doState) =>
+        doState.storage.get<number>(`meter:${CTX}:${meter}`),
+    );
+  }
+
+  it("accumulates recorded meters in storage", async () => {
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    await runInDurableObject(stub, async (instance) => {
+      await instance.recordMeter(CTX, "egress_byte", 10);
+      await instance.recordMeter(CTX, "egress_byte", 5);
+    });
+
+    expect(await meterValue("egress_byte")).toBe(15);
+  });
+
+  it("samples object storage into obj_store_byte_min", async () => {
+    await env.DB_CTX.prepare(
+      `INSERT INTO obj
+         (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key)
+       VALUES ('c', ?, 'app', 5, 0, 100, ?, NULL)`,
+    )
+      .bind(CTX, `c/${CTX}/app/5/0/100`)
+      .run();
+
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    // First tick only records the sample time; the second integrates 1 minute.
+    await runInDurableObject(stub, async (instance) => {
+      await instance.tick(T0);
+    });
+    await runInDurableObject(stub, async (instance) => {
+      await instance.tick(T0 + 60);
+    });
+
+    // 100 bytes * 1 minute.
+    expect(await meterValue("obj_store_byte_min")).toBe(100);
+  });
+
+  it("takes and clears the snapshot on the report cadence", async () => {
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    await runInDurableObject(stub, async (instance) => {
+      await instance.recordMeter(CTX, "egress_byte", 42);
+      // The first tick reports immediately (no prior report timestamp).
+      await instance.tick(T0);
+    });
+
+    expect(await meterValue("egress_byte")).toBeUndefined();
+
+    const lastReport = await runInDurableObject(stub, (_instance, doState) =>
+      doState.storage.get<number>("lastReport"),
+    );
+    expect(lastReport).toBe(T0);
+  });
+
+  it("does not report again before the cadence elapses", async () => {
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    await runInDurableObject(stub, async (instance) => {
+      await instance.tick(T0); // first report
+      await instance.recordMeter(CTX, "egress_byte", 7);
+      await instance.tick(T0 + 60); // 60s later: below the 300s cadence
+    });
+
+    expect(await meterValue("egress_byte")).toBe(7);
+  });
+});

@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
+import { SCHEDULER_NAME } from "../src/scheduler.js";
 
 const AUTH = { Authorization: "Bearer test" };
 const CTX = "fn-ctx";
@@ -192,4 +193,38 @@ describe("context function invocation", () => {
     const list = await fn("list", { method: "PUT", body: "" }, CTX);
     expect(JSON.parse(await list.text())).toEqual([]);
   });
+
+  it("records a meter for an invocation", async () => {
+    const ctx = "meter-ctx";
+    await setupCtx(ctx);
+
+    await fn("echo", { method: "PUT", body: "hi" }, ctx);
+
+    // The meter update is fire-and-forget via `waitUntil`, so poll briefly.
+    const egress = await pollMeter(ctx, "egress_byte");
+    // body "echo:hi" (7) + header "x-echo: yes" name+value (9).
+    expect(egress).toBeGreaterThanOrEqual(16);
+
+    const fnMibMilli = await pollMeter(ctx, "fn_mib_milli");
+    // 1 MiB heap * >= 100ms / 1048576.
+    expect(fnMibMilli).toBeGreaterThanOrEqual(100);
+  });
 });
+
+/** Poll scheduler storage for an accumulated meter value. */
+async function pollMeter(
+  ctx: string,
+  meter: string,
+): Promise<number | undefined> {
+  const stub = env.CRON.getByName(SCHEDULER_NAME);
+  for (let i = 0; i < 50; i++) {
+    const value = await runInDurableObject(stub, (_instance, doState) =>
+      doState.storage.get<number>(`meter:${ctx}:${meter}`),
+    );
+    if (typeof value === "number") {
+      return value;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return undefined;
+}

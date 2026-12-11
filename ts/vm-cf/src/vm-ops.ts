@@ -3,6 +3,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { putCtxObject } from "./ctx-obj.js";
 import { internalServerError, notFound } from "./errors.js";
 import type { Msg } from "./handlers/messaging.js";
+import { recordMeter } from "./meter.js";
 import { objGet, objList, objRm, safeStr, type ObjStore } from "./obj-store.js";
 
 /**
@@ -100,6 +101,15 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
   }): Promise<{ meta: string; data: Uint8Array }> {
     this.#requireCtxMeta(input.meta);
     const { meta, data } = await objGet(this.#store(), input.meta);
+    const meterPromise = recordMeter(
+      this.env,
+      this.#ctx(),
+      "egress_byte",
+      meta.length + data.length,
+    );
+    if (meterPromise) {
+      this.ctx.waitUntil(meterPromise);
+    }
     return { meta, data };
   }
 
@@ -126,6 +136,16 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
       input.createdGt,
       input.limit,
     );
+    const metaBytes = metaList.reduce((sum, meta) => sum + meta.length, 0);
+    const meterPromise = recordMeter(
+      this.env,
+      this.#ctx(),
+      "egress_byte",
+      metaBytes,
+    );
+    if (meterPromise) {
+      this.ctx.waitUntil(meterPromise);
+    }
     return { metaList };
   }
 

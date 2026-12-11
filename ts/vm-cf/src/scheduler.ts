@@ -1,7 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import { getCtxConfig, getCtxSetup, listCtxAll } from "./ctx-store.js";
-import { runCodeConfig, runCron } from "./fn-runner.js";
-import { nowSecs, objPrune, type ObjStore } from "./obj-store.js";
+import { DEFAULT_HEAP_BYTES, runCodeConfig, runCron } from "./fn-runner.js";
+import {
+  reportStripe,
+  SCHEDULER_NAME,
+  type MeterName,
+  type MeterSnapshot,
+  type StripeUsageConfig,
+} from "./meter.js";
+import { nowSecs, objMeter, objPrune, type ObjStore } from "./obj-store.js";
 
 /**
  * The name of the single scheduler instance.
@@ -9,8 +16,11 @@ import { nowSecs, objPrune, type ObjStore } from "./obj-store.js";
  * A VoidMerge deployment has exactly one scheduler; it drives cron for every
  * context and performs the periodic object-store prune. Safe-string characters
  * only, so it is a valid Durable Object name.
+ *
+ * Re-exported from `meter.ts` (its canonical home) so existing importers are
+ * unaffected.
  */
-export const SCHEDULER_NAME = "__vm_scheduler";
+export { SCHEDULER_NAME };
 
 /**
  * Minimum cron interval, in seconds.
@@ -38,6 +48,20 @@ const PRUNE_SECS = 60;
 const REFRESH_SECS = 60;
 
 /**
+ * How often object storage is sampled into the `obj_store_byte_min` meter, in
+ * seconds. Mirrors the ~60s sampling in `ObjFile`
+ * (`rs/voidmerge/src/obj/obj_file.rs`).
+ */
+const STORE_SAMPLE_SECS = 60;
+
+/**
+ * How often accumulated meters are reported to Stripe, in seconds.
+ *
+ * Mirrors the Rust stripe hook's 5-minute check interval.
+ */
+const REPORT_SECS = 60 * 5;
+
+/**
  * Maximum number of cron executions per tick.
  *
  * A tick that still has due work left re-arms for the next second, so a large
@@ -58,6 +82,10 @@ const LAST = "last:"; // last:{ctx}          -> last cron run, epoch secs
 const DIRTY = "dirty:"; // dirty:{ctx}         -> needs re-resolution
 const LAST_PRUNE = "lastPrune"; // last prune, epoch secs
 const LAST_REFRESH = "lastRefresh"; // last ctx-list refresh, epoch secs
+const METER = "meter:"; // meter:{ctx}:{name} -> accumulated meter value
+const STRIPE_CONFIG = "stripeConfig"; // the StripeUsageConfig document
+const LAST_REPORT = "lastReport"; // last stripe report, epoch secs
+const LAST_STORE_SAMPLE = "lastStoreSample"; // last storage sample, epoch secs
 
 /**
  * Round a time (epoch seconds) up to the next 60s boundary.
@@ -82,6 +110,9 @@ interface LoopbackExports {
  *   runs on the cron timer path.
  * - Run `cronReq` for every context that is due, each on its own cached worker.
  * - Prune expired objects from the shared index + bucket.
+ * - Accumulate per-context meters and sample object storage on a ~60s cadence.
+ * - Take the meter snapshot every 5 minutes and report it to Stripe when a
+ *   configuration is set.
  * - Keep exactly one alarm armed for the next time any of the above is due.
  *
  * Cron runs at 60s granularity; a context's requested interval is clamped to at
@@ -135,6 +166,46 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   /**
+   * Increment an accumulated meter for a context.
+   *
+   * Called fire-and-forget by the instrumentation in `fn-runner.ts` and the
+   * object/function handlers. The Durable Object is single-threaded, so the
+   * read-modify-write is not racy. Lost updates (eviction, dropped promise)
+   * only under-report, which is acceptable.
+   */
+  async recordMeter(
+    ctxName: string,
+    meter: MeterName,
+    value: number,
+  ): Promise<void> {
+    if (!Number.isFinite(value) || value <= 0) {
+      return;
+    }
+    const key = `${METER}${ctxName}:${meter}`;
+    const current = (await this.ctx.storage.get<number>(key)) ?? 0;
+    await this.ctx.storage.put(key, current + value);
+  }
+
+  /**
+   * Read the stored Stripe usage configuration, or `null` when none is set.
+   */
+  async getStripeConfig(): Promise<StripeUsageConfig | null> {
+    return (
+      (await this.ctx.storage.get<StripeUsageConfig>(STRIPE_CONFIG)) ?? null
+    );
+  }
+
+  /**
+   * Store the Stripe usage configuration, replacing any previous value.
+   *
+   * Persisted in Durable Object storage, so it survives eviction, restarts, and
+   * deploys. Callers are responsible for validating the shape.
+   */
+  async setStripeConfig(config: StripeUsageConfig): Promise<void> {
+    await this.ctx.storage.put(STRIPE_CONFIG, config);
+  }
+
+  /**
    * The alarm handler: run one tick and always leave an alarm armed.
    */
   async alarm(): Promise<void> {
@@ -159,6 +230,8 @@ export class Scheduler extends DurableObject<Env> {
     await this.#resolveDirty(now);
     await this.#runDue(now);
     await this.#prune(now);
+    await this.#sampleStorage(now);
+    await this.#reportMeters(now);
     await this.#arm(now);
   }
 
@@ -262,6 +335,7 @@ export class Scheduler extends DurableObject<Env> {
           ctx: ctxName,
           config,
           timeoutSecs: setup?.t ?? 10.0,
+          heapBytes: setup?.h ?? DEFAULT_HEAP_BYTES,
         });
         await this.ctx.storage.put(IV + ctxName, secs ?? 0);
       }
@@ -317,6 +391,7 @@ export class Scheduler extends DurableObject<Env> {
         ctx: ctxName,
         config,
         timeoutSecs: setup?.t ?? 10.0,
+        heapBytes: setup?.h ?? DEFAULT_HEAP_BYTES,
       });
     } catch (err) {
       console.error(`scheduler: cron failed for ${ctxName}`, err);
@@ -339,6 +414,98 @@ export class Scheduler extends DurableObject<Env> {
       await objPrune(this.#store(), now);
     } catch (err) {
       console.error("scheduler: prune failed", err);
+    }
+  }
+
+  /**
+   * Sample the object store and accumulate `obj_store_byte_min`.
+   *
+   * Mirrors `ObjFile`'s meter task: the storage bytes are multiplied by the
+   * minutes elapsed since the previous sample. The first sample only records
+   * the timestamp (there is no elapsed window yet).
+   */
+  async #sampleStorage(now: number): Promise<void> {
+    const lastRaw = await this.ctx.storage.get<number>(LAST_STORE_SAMPLE);
+    const last = typeof lastRaw === "number" ? lastRaw : 0;
+    if (now - last < STORE_SAMPLE_SECS) {
+      return;
+    }
+    await this.ctx.storage.put(LAST_STORE_SAMPLE, now);
+
+    // The first sample has no window to integrate over.
+    if (last <= 0) {
+      return;
+    }
+    const diffMin = (now - last) / 60;
+    if (diffMin <= 0) {
+      return;
+    }
+
+    try {
+      const byCtx = await objMeter(this.#store());
+      for (const [ctxName, bytes] of Object.entries(byCtx)) {
+        await this.recordMeter(
+          ctxName,
+          "obj_store_byte_min",
+          Math.floor(bytes * diffMin),
+        );
+      }
+    } catch (err) {
+      console.error("scheduler: storage meter failed", err);
+    }
+  }
+
+  /**
+   * Take the accumulated meter snapshot, clear it, and report it to Stripe.
+   *
+   * The snapshot is taken (and the counters cleared) on every cycle even when
+   * no configuration is set, so the counters cannot grow without bound.
+   * Contexts absent from the configuration are dropped, matching the Rust
+   * hook's `HashMap::take` semantics.
+   */
+  async #reportMeters(now: number): Promise<void> {
+    const lastRaw = await this.ctx.storage.get<number>(LAST_REPORT);
+    const last = typeof lastRaw === "number" ? lastRaw : 0;
+    if (last > 0 && now - last < REPORT_SECS) {
+      return;
+    }
+    await this.ctx.storage.put(LAST_REPORT, now);
+
+    const snapshot: MeterSnapshot = {};
+    const entries = await this.#entries(METER);
+    if (entries.size === 0) {
+      return;
+    }
+
+    const keys: string[] = [];
+    for (const [key, value] of entries) {
+      keys.push(key);
+      const rest = key.slice(METER.length);
+      const idx = rest.lastIndexOf(":");
+      if (idx < 0) {
+        continue;
+      }
+      const ctxName = rest.slice(0, idx);
+      const meter = rest.slice(idx + 1);
+      (snapshot[ctxName] ??= {})[meter] = typeof value === "number" ? value : 0;
+    }
+    await this.ctx.storage.delete(keys);
+
+    let config: StripeUsageConfig | null;
+    try {
+      config = await this.getStripeConfig();
+    } catch (err) {
+      console.error("scheduler: stripe config read failed", err);
+      return;
+    }
+    if (config === null) {
+      return;
+    }
+
+    try {
+      await reportStripe(config, snapshot);
+    } catch (err) {
+      console.error("scheduler: stripe report failed", err);
     }
   }
 
