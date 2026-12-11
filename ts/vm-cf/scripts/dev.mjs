@@ -19,7 +19,13 @@ const vmCfDir = fileURLToPath(new URL("..", import.meta.url));
 const localCf = fileURLToPath(
   new URL("../../../node_modules/cf/bin/cf", import.meta.url),
 );
-const cfBin = existsSync(localCf) ? localCf : "cf";
+// `bin/cf` is an extensionless Node script that relies on its `#!/usr/bin/env
+// node` shebang. Windows cannot execute such files directly (spawn reports
+// ENOENT), so run the local copy through the current Node binary. Fall back to
+// a `cf` on PATH when no local install exists.
+const useLocalCf = existsSync(localCf);
+const cfCmd = useLocalCf ? process.execPath : "cf";
+const cfArgs = useLocalCf ? [localCf] : [];
 
 function run(cmd, args, opts) {
   return new Promise((res, rej) => {
@@ -45,7 +51,7 @@ if (persist) {
 }
 
 try {
-  await run(cfBin, migrateArgs, {
+  await run(cfCmd, [...cfArgs, ...migrateArgs], {
     cwd: vmCfDir,
     env: { ...process.env, CI: "1" },
   });
@@ -54,7 +60,7 @@ try {
   process.exit(1);
 }
 
-const dev = spawn(cfBin, ["dev", "--", ...process.argv.slice(2)], {
+const dev = spawn(cfCmd, [...cfArgs, "dev", "--", ...process.argv.slice(2)], {
   cwd: vmCfDir,
   stdio: "inherit",
   env: { ...process.env, CI: "1" },
