@@ -84,6 +84,25 @@ obj-restore-full          : Restore entire server (sysadmin)
   --url       <URL>       : The server url (env: VM_URL=)
   --token     <TOKEN>     : The ctxadmin api token to use (env: VM_TOKEN=)
 
+obj-backup-stream         : Stream a full server backup as tar to stdout (sysadmin)
+                            The archive contains one tar entry per object, named
+                            by its meta path. Pipe through gzip for compression.
+  --url       <URL>       : The server url (env: VM_URL=)
+  --token     <TOKEN>     : The sysadmin api token to use (env: VM_TOKEN=)
+  --created-gt <NUMBER>   : Filter by items with created_secs larger than the
+                            supplied number. This allows for incrementals.
+                            (env: VM_CREATED_GT=) (def: 0.0)
+
+obj-restore-stream        : Restore a full server backup from tar on stdin (sysadmin)
+                            This is a merge, not a wipe: an existing object
+                            with a newer created_secs is kept.
+                            WARNING: this will restore the raw data,
+                            but any new contexts created will not be running.
+                            You will need to restart the server to access
+                            new contexts.
+  --url       <URL>       : The server url (env: VM_URL=)
+  --token     <TOKEN>     : The sysadmin api token to use (env: VM_TOKEN=)
+
 obj-backup                : Backup an object store to a local zipfile (ctxadmin)
   --url       <URL>       : The server url (env: VM_URL=)
   --token     <TOKEN>     : The ctxadmin api token to use (env: VM_TOKEN=)

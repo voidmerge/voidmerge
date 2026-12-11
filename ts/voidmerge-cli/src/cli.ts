@@ -5,9 +5,11 @@ import {
   runCtxConfig,
   runCtxSetup,
   runHealth,
+  runObjBackupStream,
   runObjGet,
   runObjList,
   runObjPut,
+  runObjRestoreStream,
   runTest,
 } from "./commands.js";
 
@@ -375,6 +377,65 @@ program
   )
   .action(async (opts) => {
     await runObjPut(opts);
+  });
+
+program
+  .command("obj-backup-stream")
+  .description(
+    "Stream a full server backup as tar to stdout (sysadmin)\n" +
+      "Pipe through gzip for compression",
+  )
+  .addOption(
+    new Option("--url <url>", "The server url (env: VM_URL=)")
+      .env("VM_URL")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--token <token>",
+      "The sysadmin api token to use (env: VM_TOKEN=)",
+    )
+      .env("VM_TOKEN")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--created-gt <number>",
+      "Filter by items with created_secs larger than the supplied number. This allows for incrementals. (env: VM_CREATED_GT=) (def: 0.0)",
+    )
+      .env("VM_CREATED_GT")
+      .argParser(argF64)
+      .default(0.0),
+  )
+  .action(async (opts) => {
+    await runObjBackupStream(opts);
+  });
+
+program
+  .command("obj-restore-stream")
+  .description(
+    "Restore a full server backup from tar on stdin (sysadmin)\n" +
+      "This is a merge, not a wipe: an existing object with a newer\n" +
+      "created_secs is kept.\n" +
+      "WARNING: this will restore the raw data, but any new contexts\n" +
+      "created will not be running. You will need to restart the server\n" +
+      "to access new contexts.",
+  )
+  .addOption(
+    new Option("--url <url>", "The server url (env: VM_URL=)")
+      .env("VM_URL")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--token <token>",
+      "The sysadmin api token to use (env: VM_TOKEN=)",
+    )
+      .env("VM_TOKEN")
+      .makeOptionMandatory(),
+  )
+  .action(async (opts) => {
+    await runObjRestoreStream(opts);
   });
 
 program.action(() => {

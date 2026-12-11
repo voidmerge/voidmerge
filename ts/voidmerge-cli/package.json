@@ -20,6 +20,7 @@
   "dependencies": {
     "@voidmerge/voidmerge-client": "^0.0.27",
     "@voidmerge/voidmerge-types": "^0.0.27",
-    "commander": "^14.0.0"
+    "commander": "^14.0.0",
+    "nanotar": "^0.3.0"
   }
 }

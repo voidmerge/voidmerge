@@ -212,6 +212,27 @@ fn arg_parse() -> Result<Arg> {
                 token: exp!(args, "token").into(),
             })
         }
+        "obj-backup-stream" => {
+            args.set_default_env("url", "VM_URL");
+            args.set_default_env("token", "VM_TOKEN");
+            args.set_default_env("created-gt", "VM_CREATED_GT");
+            args.set_default("created-gt", "0.0");
+            Ok(Arg::ObjBackupStream {
+                url: exp!(args, "url").into(),
+                token: exp!(args, "token").into(),
+                created_gt: exp!(args, "created-gt")
+                    .parse()
+                    .map_err(Error::other)?,
+            })
+        }
+        "obj-restore-stream" => {
+            args.set_default_env("url", "VM_URL");
+            args.set_default_env("token", "VM_TOKEN");
+            Ok(Arg::ObjRestoreStream {
+                url: exp!(args, "url").into(),
+                token: exp!(args, "token").into(),
+            })
+        }
         "obj-backup" => {
             args.set_default_env("url", "VM_URL");
             args.set_default_env("token", "VM_TOKEN");
@@ -259,7 +280,11 @@ async fn main() -> Result<()> {
         )
         .from_env_lossy();
 
-    let fmt_layer = tracing_subscriber::fmt::layer().json();
+    // Logs go to stderr: several commands (e.g. `obj-get`, `obj-backup-stream`)
+    // use stdout for raw data.
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(std::io::stderr);
 
     let sub = tracing_subscriber::Registry::default()
         .with(filter_layer)
@@ -380,6 +405,15 @@ enum Arg {
         token: Arc<str>,
     },
     ObjRestoreFull {
+        url: String,
+        token: Arc<str>,
+    },
+    ObjBackupStream {
+        url: String,
+        token: Arc<str>,
+        created_gt: f64,
+    },
+    ObjRestoreStream {
         url: String,
         token: Arc<str>,
     },
@@ -673,6 +707,75 @@ impl Arg {
                     voidmerge::http_client::HttpClient::new(Default::default());
                 client.obj_restore_full(&url, &token).await?;
                 eprintln!("#vm#obj-restore-full#complete#");
+                Ok(())
+            }
+            Self::ObjBackupStream {
+                url,
+                token,
+                mut created_gt,
+            } => {
+                let client =
+                    voidmerge::http_client::HttpClient::new(Default::default());
+
+                let stdout = std::io::stdout();
+                let mut tar = tar::Builder::new(stdout.lock());
+
+                loop {
+                    let res = client
+                        .obj_backup_list(&url, &token, created_gt, 1000)
+                        .await?;
+                    if res.is_empty() {
+                        break;
+                    }
+                    for meta in res {
+                        let created_secs = meta.created_secs();
+                        if created_secs > created_gt {
+                            created_gt = created_secs;
+                        }
+
+                        let (meta, data) =
+                            client.obj_backup_get(&url, &token, meta).await?;
+                        eprintln!("#vm#meta#{meta}#");
+
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(data.len() as u64);
+                        header.set_mode(0o644);
+                        header.set_mtime(0);
+                        header.set_cksum();
+                        tar.append_data(&mut header, meta.to_string(), &*data)?;
+                    }
+                }
+
+                tar.finish()?;
+
+                eprintln!("#vm#createdGt#{created_gt}#");
+                Ok(())
+            }
+            Self::ObjRestoreStream { url, token } => {
+                let client =
+                    voidmerge::http_client::HttpClient::new(Default::default());
+
+                let stdin = std::io::stdin();
+                let mut tar = tar::Archive::new(stdin.lock());
+
+                for entry in tar.entries()? {
+                    let mut entry = entry?;
+                    let meta = crate::obj::ObjMeta(
+                        entry.path()?.to_string_lossy().to_string().into(),
+                    );
+                    let mut data = Vec::new();
+                    {
+                        use std::io::Read;
+                        entry.read_to_end(&mut data)?;
+                    }
+
+                    let meta = client
+                        .obj_backup_put(&url, &token, meta, data.into())
+                        .await?;
+                    eprintln!("#vm#meta#{meta}#");
+                }
+
+                eprintln!("#vm#obj-restore-stream#complete#");
                 Ok(())
             }
             Self::ObjBackup {

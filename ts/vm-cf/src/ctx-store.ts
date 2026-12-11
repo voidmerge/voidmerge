@@ -74,6 +74,68 @@ async function getDoc(
 }
 
 /**
+ * A raw context document, with its `created` stamp.
+ */
+export interface CtxDocRow {
+  /** The document's `created` timestamp. */
+  created: number;
+  /** The document's raw MessagePack payload. */
+  data: Uint8Array;
+}
+
+/**
+ * Read a singleton context document's raw payload and `created` stamp, or
+ * `null` when none exists.
+ *
+ * Used by the streaming backup path, which must surface the stored `created`.
+ */
+export async function getCtxDoc(
+  store: ObjStore,
+  kind: string,
+  ctx: string,
+): Promise<CtxDocRow | null> {
+  const row = await store.db
+    .prepare("SELECT created, data FROM ctx_doc WHERE ctx = ? AND kind = ?")
+    .bind(ctx, kind)
+    .first<{
+      created: number;
+      data: ArrayBuffer | ArrayBufferView | number[] | null;
+    }>();
+  if (!row || row.data === null) {
+    return null;
+  }
+  return { created: row.created, data: toBytes(row.data) };
+}
+
+/**
+ * Upsert a singleton context document with an explicit `created` stamp.
+ *
+ * Used by the streaming restore path, which must preserve the backed-up
+ * timestamp rather than stamping the current time. Mirrors `MemIndex::put`:
+ * the incumbent is kept unless the incoming `created` is strictly greater, so a
+ * restore is a merge rather than an unconditional overwrite.
+ */
+export async function setCtxDoc(
+  store: ObjStore,
+  kind: string,
+  ctx: string,
+  created: number,
+  data: Uint8Array,
+): Promise<void> {
+  await store.db
+    .prepare(
+      `INSERT INTO ctx_doc (ctx, kind, created, data)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (ctx, kind) DO UPDATE SET
+         created = excluded.created,
+         data = excluded.data
+       WHERE ctx_doc.created < excluded.created`,
+    )
+    .bind(ctx, kind, created, data)
+    .run();
+}
+
+/**
  * Store a context setup document.
  *
  * Mirrors `ObjWrap::set_ctx_setup`: the MessagePack-encoded setup replaces any

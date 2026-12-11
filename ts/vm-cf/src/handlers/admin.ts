@@ -1,12 +1,28 @@
-import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
+import {
+  CtxConfig,
+  CtxSetup,
+  ObjListResponse,
+} from "@voidmerge/voidmerge-types";
 import type { Context } from "hono";
 import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
+import { objBackupGet, objBackupList, objBackupPut } from "../backup.js";
 import { setCtxConfig, setCtxSetup } from "../ctx-store.js";
 import { badRequest, notFound, notImplemented } from "../errors.js";
 import { validateStripeConfig, type StripeUsageConfig } from "../meter.js";
 import { safeStr, type ObjStore } from "../obj-store.js";
 import { SCHEDULER_NAME } from "../scheduler.js";
 import type { App } from "../types.js";
+import { listQuery, toBody } from "./object-store.js";
+
+/**
+ * Content type for MessagePack-encoded response bodies.
+ */
+const MSGPACK = "application/msgpack";
+
+/**
+ * Content type for raw object payloads.
+ */
+const OCTET_STREAM = "application/octet-stream";
 
 /**
  * Maximum heap bytes, in MiB, that a context may request.
@@ -104,6 +120,9 @@ function checkCtxConfig(config: CtxConfig): void {
  * - `PUT /:ctx/_vm_/config`        (ctxadmin)
  * - `GET /_vm_/obj-backup-full[/]` (sysadmin)
  * - `GET /_vm_/obj-restore-full[/]`(sysadmin)
+ * - `GET /_vm_/obj-backup-list[/]` (sysadmin)
+ * - `GET /_vm_/obj-backup-get`      (sysadmin)
+ * - `PUT /_vm_/obj-backup-put`      (sysadmin)
  * - `GET /_vm_/stripe-config`      (sysadmin)
  * - `PUT /_vm_/stripe-config`      (sysadmin)
  */
@@ -160,6 +179,48 @@ export function registerAdmin(app: App): void {
   app.get("/_vm_/obj-restore-full/", (c) => {
     requireSysAdmin(c);
     return notImplemented(c);
+  });
+
+  app.get("/_vm_/obj-backup-list", async (c) => {
+    requireSysAdmin(c);
+    const { createdGt, limit } = listQuery(c);
+    const metaList = await objBackupList(store(c), createdGt, limit);
+    return c.body(toBody(new ObjListResponse({ metaList }).toMsgpack()), 200, {
+      "Content-Type": MSGPACK,
+    });
+  });
+
+  app.get("/_vm_/obj-backup-list/", async (c) => {
+    requireSysAdmin(c);
+    const { createdGt, limit } = listQuery(c);
+    const metaList = await objBackupList(store(c), createdGt, limit);
+    return c.body(toBody(new ObjListResponse({ metaList }).toMsgpack()), 200, {
+      "Content-Type": MSGPACK,
+    });
+  });
+
+  app.get("/_vm_/obj-backup-get", async (c) => {
+    requireSysAdmin(c);
+    const meta = c.req.query("meta");
+    if (meta === undefined || meta.length === 0) {
+      throw badRequest("missing meta");
+    }
+    const { meta: outMeta, data } = await objBackupGet(store(c), meta);
+    return c.body(toBody(data), 200, {
+      "Content-Type": OCTET_STREAM,
+      "X-VM-Meta": outMeta,
+    });
+  });
+
+  app.put("/_vm_/obj-backup-put", async (c) => {
+    requireSysAdmin(c);
+    const meta = c.req.query("meta");
+    if (meta === undefined || meta.length === 0) {
+      throw badRequest("missing meta");
+    }
+    const data = new Uint8Array(await c.req.arrayBuffer());
+    const outMeta = await objBackupPut(store(c), meta, data);
+    return c.text(outMeta);
   });
 
   app.get("/_vm_/stripe-config", async (c) => {

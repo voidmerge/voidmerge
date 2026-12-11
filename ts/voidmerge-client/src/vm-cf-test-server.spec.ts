@@ -1,4 +1,5 @@
 import { VmCfTestServer } from "./vm-cf-test-server.js";
+import { VmNodeTestServer } from "./vm-node-test-server.js";
 import * as VM from "./index.js";
 
 /// `cf dev` boots Vite and workerd, which can take a while (especially the
@@ -71,6 +72,108 @@ describe("voidmerge-client vm-cf", () => {
       });
 
       expect(meta2).toEqual(meta);
+      expect(new TextDecoder().decode(data)).toEqual("hello");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "backup list, get, put",
+    async () => {
+      await setup("obj-simple");
+
+      const { meta } = await VM.objPut({
+        url: test.url,
+        token: "test",
+        ctx: "test",
+        appPath: "alice",
+        data: new TextEncoder().encode("hello"),
+      });
+
+      const { metaList } = await VM.objBackupList({
+        url: test.url,
+        token: "test",
+      });
+      expect(metaList).toContain(meta);
+      // The context's `ctx_doc` rows are surfaced as synthesized x/d metas.
+      expect(metaList.some((m) => m.startsWith("x/test/setup/"))).toBe(true);
+      expect(metaList.some((m) => m.startsWith("d/test/config/"))).toBe(true);
+
+      const got = await VM.objBackupGet({
+        url: test.url,
+        token: "test",
+        meta,
+      });
+      expect(got.meta).toEqual(meta);
+      expect(new TextDecoder().decode(got.data)).toEqual("hello");
+
+      const restored = meta.replace("/alice/", "/alice2/");
+      const put = await VM.objBackupPut({
+        url: test.url,
+        token: "test",
+        meta: restored,
+        data: got.data,
+      });
+      expect(put.meta).toEqual(restored);
+
+      const { meta: meta2, data } = await VM.objGet({
+        url: test.url,
+        token: "test",
+        ctx: "test",
+        appPath: "alice2",
+      });
+      expect(meta2).toEqual(restored);
+      expect(new TextDecoder().decode(data)).toEqual("hello");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "cross-impl restore from the rust server",
+    async () => {
+      // Collect an archive from the Rust server.
+      const rust = await VmNodeTestServer.spawn(
+        "ts/test-integration/dist/bundle-obj-simple.js",
+      );
+      const archive: { meta: string; data: Uint8Array }[] = [];
+      try {
+        const rustUrl = `http://127.0.0.1:${rust.port()}`;
+        await VM.objPut({
+          url: rustUrl,
+          token: "test",
+          ctx: "test",
+          appPath: "alice",
+          data: new TextEncoder().encode("hello"),
+        });
+        const { metaList } = await VM.objBackupList({
+          url: rustUrl,
+          token: "test",
+        });
+        for (const meta of metaList) {
+          const got = await VM.objBackupGet({
+            url: rustUrl,
+            token: "test",
+            meta,
+          });
+          archive.push({ meta: got.meta, data: got.data });
+        }
+      } finally {
+        await rust.kill();
+      }
+
+      // The Rust archive includes x/test/setup and d/test/config; restoring it
+      // onto CF routes those into `ctx_doc`.
+      await setup("obj-simple");
+      for (const { meta, data } of archive) {
+        await VM.objBackupPut({ url: test.url, token: "test", meta, data });
+      }
+
+      const { data } = await VM.objGet({
+        url: test.url,
+        token: "test",
+        ctx: "test",
+        appPath: "alice",
+      });
       expect(new TextDecoder().decode(data)).toEqual("hello");
     },
     TIMEOUT,

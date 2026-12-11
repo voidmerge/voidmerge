@@ -332,6 +332,103 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  "/_vm_/obj-backup-list":
+    get:
+      tags: [admin]
+      operationId: objBackupList
+      summary: List object metadata for a full system backup (sysadmin)
+      description: |
+        List object metadata across every context for a streaming system backup.
+        Requires a sysadmin token. The `s/` sys-prefix (sysadmin tokens) is
+        excluded.
+
+        A trailing-slash variant (`GET /_vm_/obj-backup-list/`) is also
+        accepted.
+      parameters:
+        - $ref: "#/components/parameters/CreatedGt"
+        - $ref: "#/components/parameters/Limit"
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/ObjList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/_vm_/obj-backup-get":
+    get:
+      tags: [admin]
+      operationId: objBackupGet
+      summary: Get a single object for a full system backup (sysadmin)
+      description: |
+        Fetch one object's raw data by its meta path. Requires a sysadmin token.
+        The stored meta path is echoed in the `X-VM-Meta` response header.
+      parameters:
+        - $ref: "#/components/parameters/Meta"
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The raw object data.
+          headers:
+            X-VM-Meta:
+              description: The stored object meta path.
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  "/_vm_/obj-backup-put":
+    put:
+      tags: [admin]
+      operationId: objBackupPut
+      summary: Put a single object during a full system restore (sysadmin)
+      description: |
+        Store one object's raw data by its meta path. Requires a sysadmin token.
+        This is a byte-exact restore: it bypasses the context object check and
+        preserves `created`/`expires`. The `s/` sys-prefix is rejected, and the
+        `byte_length` in `meta` must match the body.
+
+        The put follows the normal merge rules: an existing object with a newer
+        `created` is kept.
+      parameters:
+        - $ref: "#/components/parameters/Meta"
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          $ref: "#/components/responses/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   "/_vm_/stripe-config":
     get:
       tags: [admin]
@@ -610,6 +707,16 @@ components:
         type: number
         format: double
         default: 1000
+
+    Meta:
+      name: meta
+      in: query
+      required: true
+      description: |
+        The object meta path, URL-encoded:
+        `{sysPrefix}/{ctx}/{appPath}/{createdSecs}/{expiresSecs}/{byteLength}`.
+      schema:
+        type: string
 
   responses:
     Ok:

@@ -459,3 +459,97 @@ export async function objGet(
   );
   return ObjGetResponse.fromMsgpack(res);
 }
+
+/**
+ * List object metadata for a full server backup. Requires a sysadmin token.
+ */
+export async function objBackupList(
+  input: {
+    url: URL | string;
+    token: string;
+    createdGt?: string | number;
+    limit?: string | number;
+  } & RequestOptions,
+): Promise<ObjListResponse> {
+  const { url, token, createdGt, limit } = input;
+  const c = createdGt ? createdGt.toString() : "0";
+  const l = limit ? limit.toString() : "1000";
+  const res = await get(
+    url,
+    "_vm_/obj-backup-list",
+    { "created-gt": c, limit: l },
+    token,
+    input,
+  );
+  return ObjListResponse.fromMsgpack(res);
+}
+
+/**
+ * Get a single object for a full server backup. Requires a sysadmin token.
+ *
+ * The stored meta is echoed back in the `X-VM-Meta` response header.
+ */
+export async function objBackupGet(
+  input: {
+    url: URL | string;
+    token: string;
+    meta: string;
+  } & RequestOptions,
+): Promise<{ meta: string; data: Uint8Array }> {
+  const { url, token, meta } = input;
+  const getUrl = new URL(url);
+  getUrl.pathname = "_vm_/obj-backup-get";
+  getUrl.searchParams.set("meta", meta);
+  const headers: { [k: string]: string } = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (input.connectionClose) {
+    headers.Connection = "close";
+  }
+  const res = await fetchWithTimeout(
+    getUrl,
+    { headers },
+    input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  );
+  if (res.status >= 400) {
+    const msg = await res.text();
+    throw new Error(`error(${res.status}): ${msg}`);
+  }
+  const outMeta = res.headers.get("X-VM-Meta") ?? meta;
+  const data = new Uint8Array(await res.arrayBuffer());
+  return { meta: outMeta, data };
+}
+
+/**
+ * Put a single object during a full server restore. Requires a sysadmin token.
+ */
+export async function objBackupPut(
+  input: {
+    url: URL | string;
+    token: string;
+    meta: string;
+    data: Uint8Array;
+  } & RequestOptions,
+): Promise<{ meta: string }> {
+  const { url, token, meta, data } = input;
+  const putUrl = new URL(url);
+  putUrl.pathname = "_vm_/obj-backup-put";
+  putUrl.searchParams.set("meta", meta);
+  const headers: { [k: string]: string } = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (input.connectionClose) {
+    headers.Connection = "close";
+  }
+  const res = await fetchWithTimeout(
+    putUrl,
+    {
+      body: data.slice(0, data.byteLength),
+      headers,
+      method: "PUT",
+    },
+    input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  );
+  const out = await handle(res);
+  return { meta: new TextDecoder().decode(out) };
+}

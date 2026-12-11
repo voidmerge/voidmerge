@@ -138,6 +138,22 @@ pub async fn http_server(
             axum::routing::get(route_obj_restore_full),
         )
         .route(
+            "/_vm_/obj-backup-list",
+            axum::routing::get(route_obj_backup_list),
+        )
+        .route(
+            "/_vm_/obj-backup-list/",
+            axum::routing::get(route_obj_backup_list),
+        )
+        .route(
+            "/_vm_/obj-backup-get",
+            axum::routing::get(route_obj_backup_get),
+        )
+        .route(
+            "/_vm_/obj-backup-put",
+            axum::routing::put(route_obj_backup_put),
+        )
+        .route(
             "/{ctx}/_vm_/config",
             axum::routing::put(route_ctx_config_put),
         )
@@ -481,6 +497,69 @@ async fn route_obj_restore_full(
     let token = auth_token(&headers);
     state.server.obj_restore_full(token).await?;
     Ok("Ok".into_response())
+}
+
+async fn route_obj_backup_list(
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ObjListQuery>,
+    axum::extract::ConnectInfo(_addr): axum::extract::ConnectInfo<
+        std::net::SocketAddr,
+    >,
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+) -> AxumResult {
+    let token = auth_token(&headers);
+    let limit = query.limit.clamp(0.0, 1000.0).floor() as u32;
+    let meta_list = state
+        .server
+        .obj_backup_list(token, query.created_gt, limit)
+        .await?;
+    Ok(
+        bytes::Bytes::from_encode(&ObjListOutput { meta_list })?
+            .into_response(),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct ObjBackupQuery {
+    #[serde(default)]
+    meta: String,
+}
+
+async fn route_obj_backup_get(
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ObjBackupQuery>,
+    axum::extract::ConnectInfo(_addr): axum::extract::ConnectInfo<
+        std::net::SocketAddr,
+    >,
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+) -> AxumResult {
+    let token = auth_token(&headers);
+    let meta = crate::obj::ObjMeta(query.meta.into());
+    let (meta, data) = state.server.obj_backup_get(token, meta).await?;
+
+    let mut res = axum::response::Response::builder()
+        .header("content-type", "application/octet-stream");
+
+    if let Ok(v) = axum::http::HeaderValue::from_str(&meta) {
+        res = res.header("X-VM-Meta", v);
+    }
+
+    Ok(res.body(axum::body::Body::from(data)).unwrap())
+}
+
+async fn route_obj_backup_put(
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ObjBackupQuery>,
+    axum::extract::ConnectInfo(_addr): axum::extract::ConnectInfo<
+        std::net::SocketAddr,
+    >,
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    payload: bytes::Bytes,
+) -> AxumResult {
+    let token = auth_token(&headers);
+    let meta = crate::obj::ObjMeta(query.meta.into());
+    let meta = state.server.obj_backup_put(token, meta, payload).await?;
+    Ok(meta.0.to_string().into_response())
 }
 
 #[axum::debug_handler]

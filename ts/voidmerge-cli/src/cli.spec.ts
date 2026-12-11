@@ -8,6 +8,7 @@ const TIMEOUT = 60000;
 
 const CLI = fileURLToPath(new URL("./cli.js", import.meta.url));
 const OBJ_SIMPLE = "ts/test-integration/dist/bundle-obj-simple.js";
+const RUST_MANIFEST = "rs/voidmerge/Cargo.toml";
 
 const pkg = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
@@ -29,6 +30,46 @@ function runCli(args: string[], input?: Uint8Array): Promise<CliResult> {
       }
     }
     const proc = spawn(process.execPath, [CLI, ...args], { env });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    proc.stdout.on("data", (d) => stdout.push(d));
+    proc.stderr.on("data", (d) => stderr.push(d));
+    proc.on("error", rej);
+    proc.on("close", (code) =>
+      res({
+        code: code ?? 0,
+        stdout: Buffer.concat(stdout),
+        stderr: Buffer.concat(stderr),
+      }),
+    );
+    if (input) {
+      proc.stdin.write(input);
+    }
+    proc.stdin.end();
+  });
+}
+
+/**
+ * Run the Rust `vm` CLI.
+ *
+ * Uses the installed `vm` binary in CI (mirroring `VmNodeTestServer`),
+ * falling back to `cargo run` locally.
+ */
+function runRustCli(args: string[], input?: Uint8Array): Promise<CliResult> {
+  return new Promise((res, rej) => {
+    let pname = "vm";
+    const pargs = [...args];
+    if (!process.env.CI) {
+      pname = "cargo";
+      pargs.unshift("run", "--manifest-path", RUST_MANIFEST, "--");
+    }
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.startsWith("VM_")) {
+        delete env[key];
+      }
+    }
+    const proc = spawn(pname, pargs, { env });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     proc.stdout.on("data", (d) => stdout.push(d));
@@ -169,6 +210,135 @@ describe("voidmerge-cli", () => {
       expect(list.code).toEqual(0);
       expect(list.stdout.toString()).toContain("c/test/bob/");
       expect(list.stderr.toString().trim()).toEqual("#vm#list-count#1#");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "obj-backup-stream / obj-restore-stream",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          "alice",
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+
+      const backup = await runCli([
+        "obj-backup-stream",
+        "--url",
+        url,
+        "--token",
+        "test",
+      ]);
+      expect(backup.code).toEqual(0);
+      expect(backup.stdout.length).toBeGreaterThan(0);
+      expect(backup.stderr.toString()).toContain("#vm#createdGt#");
+
+      const restore = await runCli(
+        ["obj-restore-stream", "--url", url, "--token", "test"],
+        backup.stdout,
+      );
+      expect(restore.code).toEqual(0);
+      expect(restore.stderr.toString()).toContain(
+        "#vm#obj-restore-stream#complete#",
+      );
+
+      const get = await runCli([
+        "obj-get",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--app-path",
+        "alice",
+      ]);
+      expect(get.stdout.toString()).toEqual("hello");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "cross-CLI tar round-trip (long names)",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      // A >100-byte app path forces a GNU long-name tar entry.
+      const appPath = "a".repeat(120);
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          appPath,
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+
+      // Rust backup -> TS restore.
+      const rustBackup = await runRustCli([
+        "obj-backup-stream",
+        "--url",
+        url,
+        "--token",
+        "test",
+      ]);
+      expect(rustBackup.code).toEqual(0);
+      expect(rustBackup.stdout.length).toBeGreaterThan(0);
+      const tsRestore = await runCli(
+        ["obj-restore-stream", "--url", url, "--token", "test"],
+        rustBackup.stdout,
+      );
+      expect(tsRestore.code).toEqual(0);
+
+      // TS backup -> Rust restore.
+      const tsBackup = await runCli([
+        "obj-backup-stream",
+        "--url",
+        url,
+        "--token",
+        "test",
+      ]);
+      expect(tsBackup.code).toEqual(0);
+      const rustRestore = await runRustCli(
+        ["obj-restore-stream", "--url", url, "--token", "test"],
+        tsBackup.stdout,
+      );
+      expect(rustRestore.code).toEqual(0);
+
+      // The long-named object survived both directions.
+      const get = await runCli([
+        "obj-get",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--app-path",
+        appPath,
+      ]);
+      expect(get.code).toEqual(0);
+      expect(get.stdout.toString()).toEqual("hello");
     },
     TIMEOUT,
   );
