@@ -108,6 +108,14 @@ impl<Info: Clone> MemIndex<Info> {
             return;
         }
         let pfx = Pfx::new(&meta);
+        if let Some((orig_meta, _)) = self.map.get(&pfx)
+            && *orig_meta == meta
+        {
+            // Exact idempotent repeat: the incumbent's meta (and therefore its
+            // content-addressed files) is identical to the incoming write, so
+            // keep it and do not schedule anything for deletion.
+            return;
+        }
         let created_secs = meta.created_secs();
         if let Some((orig_meta, orig_info)) =
             self.map.insert(created_secs, pfx, (meta, info))

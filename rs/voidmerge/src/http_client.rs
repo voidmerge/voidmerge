@@ -249,4 +249,106 @@ impl HttpClient {
         }
         Ok(())
     }
+
+    /// Call the admin obj-backup-list api on a VoidMerge server.
+    pub async fn obj_backup_list(
+        &self,
+        url: &str,
+        token: &str,
+        created_gt: f64,
+        limit: u32,
+    ) -> Result<Vec<crate::obj::ObjMeta>> {
+        let mut url: reqwest::Url =
+            url.parse().map_err(std::io::Error::other)?;
+        url.set_path("_vm_/obj-backup-list");
+        url.query_pairs_mut()
+            .clear()
+            .append_pair("created-gt", &created_gt.to_string())
+            .append_pair("limit", &limit.to_string());
+        let token = format!("Bearer {}", token);
+        let res = self
+            .client
+            .get(url)
+            .header("Authorization", token)
+            .send()
+            .await
+            .map_err(std::io::Error::other)?;
+        if res.error_for_status_ref().is_err() {
+            return Err(std::io::Error::other(
+                res.text().await.map_err(std::io::Error::other)?,
+            ));
+        }
+        let res = res.bytes().await.map_err(std::io::Error::other)?;
+        #[derive(serde::Deserialize)]
+        struct R {
+            #[serde(rename = "metaList")]
+            meta_list: Vec<crate::obj::ObjMeta>,
+        }
+        let res: R = res.to_decode()?;
+        Ok(res.meta_list)
+    }
+
+    /// Call the admin obj-backup-get api on a VoidMerge server.
+    pub async fn obj_backup_get(
+        &self,
+        url: &str,
+        token: &str,
+        meta: crate::obj::ObjMeta,
+    ) -> Result<(crate::obj::ObjMeta, bytes::Bytes)> {
+        let mut url: reqwest::Url =
+            url.parse().map_err(std::io::Error::other)?;
+        url.set_path("_vm_/obj-backup-get");
+        url.query_pairs_mut().clear().append_pair("meta", &meta);
+        let token = format!("Bearer {}", token);
+        let res = self
+            .client
+            .get(url)
+            .header("Authorization", token)
+            .send()
+            .await
+            .map_err(std::io::Error::other)?;
+        if res.error_for_status_ref().is_err() {
+            return Err(std::io::Error::other(
+                res.text().await.map_err(std::io::Error::other)?,
+            ));
+        }
+        let meta = res
+            .headers()
+            .get("X-VM-Meta")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| crate::obj::ObjMeta(s.into()))
+            .unwrap_or(meta);
+        let data = res.bytes().await.map_err(std::io::Error::other)?;
+        Ok((meta, data))
+    }
+
+    /// Call the admin obj-backup-put api on a VoidMerge server.
+    pub async fn obj_backup_put(
+        &self,
+        url: &str,
+        token: &str,
+        meta: crate::obj::ObjMeta,
+        data: bytes::Bytes,
+    ) -> Result<crate::obj::ObjMeta> {
+        let mut url: reqwest::Url =
+            url.parse().map_err(std::io::Error::other)?;
+        url.set_path("_vm_/obj-backup-put");
+        url.query_pairs_mut().clear().append_pair("meta", &meta);
+        let token = format!("Bearer {}", token);
+        let res = self
+            .client
+            .put(url)
+            .header("Authorization", token)
+            .body(data)
+            .send()
+            .await
+            .map_err(std::io::Error::other)?;
+        if res.error_for_status_ref().is_err() {
+            return Err(std::io::Error::other(
+                res.text().await.map_err(std::io::Error::other)?,
+            ));
+        }
+        let res = res.text().await.map_err(std::io::Error::other)?;
+        Ok(crate::obj::ObjMeta(res.into()))
+    }
 }

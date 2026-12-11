@@ -8,11 +8,16 @@ import {
   ctxConfig,
   ctxSetup,
   health,
+  objBackupGet,
+  objBackupList,
+  objBackupPut,
   objGet,
   objList,
   objPut,
 } from "@voidmerge/voidmerge-client";
 import { VmCfTestServer } from "@voidmerge/voidmerge-client/vm-cf-test-server";
+import { parseTar } from "nanotar";
+import { createTarGnu } from "./tar.js";
 
 /**
  * Split a comma-delimited option/environment value into a list, mirroring the
@@ -221,6 +226,82 @@ export async function runObjPut(opts: {
     data,
   });
   process.stderr.write(`#vm#meta#${meta}#\n`);
+}
+
+/**
+ * Stream a full server backup as a tar archive to stdout (sysadmin).
+ *
+ * Pages the server's `obj-backup-list` (advancing `created-gt` to the largest
+ * `created_secs` seen), fetches each blob, and writes one tar entry per object
+ * named by its raw meta path. Pipe through `gzip` for compression.
+ */
+export async function runObjBackupStream(opts: {
+  url: string;
+  token: string;
+  createdGt?: string | number;
+}): Promise<void> {
+  let createdGt = num(opts.createdGt, 0.0);
+  const files: { name: string; data: Uint8Array }[] = [];
+
+  while (true) {
+    const { metaList } = await objBackupList({
+      url: opts.url,
+      token: opts.token,
+      createdGt,
+      limit: 1000,
+    });
+
+    if (metaList.length === 0) {
+      break;
+    }
+
+    for (const meta of metaList) {
+      const createdSecs = parseObjMeta(meta).createdSecs;
+      if (createdSecs > createdGt) {
+        createdGt = createdSecs;
+      }
+
+      const { meta: outMeta, data } = await objBackupGet({
+        url: opts.url,
+        token: opts.token,
+        meta,
+      });
+      process.stderr.write(`#vm#meta#${outMeta}#\n`);
+      files.push({ name: outMeta, data });
+    }
+  }
+
+  process.stdout.write(createTarGnu(files));
+  process.stderr.write(`#vm#createdGt#${createdGt}#\n`);
+}
+
+/**
+ * Restore a full server backup from a tar archive on stdin (sysadmin).
+ *
+ * Each tar entry's name is the object's meta path; the entry's data is stored
+ * via `obj-backup-put`.
+ */
+export async function runObjRestoreStream(opts: {
+  url: string;
+  token: string;
+}): Promise<void> {
+  const data = await readStdin();
+  const files = parseTar(data);
+
+  for (const file of files) {
+    if (file.type !== "file" || !file.data) {
+      continue;
+    }
+    const { meta } = await objBackupPut({
+      url: opts.url,
+      token: opts.token,
+      meta: file.name,
+      data: file.data,
+    });
+    process.stderr.write(`#vm#meta#${meta}#\n`);
+  }
+
+  process.stderr.write("#vm#obj-restore-stream#complete#\n");
 }
 
 /**

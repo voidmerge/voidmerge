@@ -174,6 +174,63 @@ describe("voidmerge-cli", () => {
   );
 
   it(
+    "obj-backup-stream / obj-restore-stream",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          "alice",
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+
+      const backup = await runCli([
+        "obj-backup-stream",
+        "--url",
+        url,
+        "--token",
+        "test",
+      ]);
+      expect(backup.code).toEqual(0);
+      expect(backup.stdout.length).toBeGreaterThan(0);
+      expect(backup.stderr.toString()).toContain("#vm#createdGt#");
+
+      const restore = await runCli(
+        ["obj-restore-stream", "--url", url, "--token", "test"],
+        backup.stdout,
+      );
+      expect(restore.code).toEqual(0);
+      expect(restore.stderr.toString()).toContain(
+        "#vm#obj-restore-stream#complete#",
+      );
+
+      const get = await runCli([
+        "obj-get",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--app-path",
+        "alice",
+      ]);
+      expect(get.stdout.toString()).toEqual("hello");
+    },
+    TIMEOUT,
+  );
+
+  it(
     "ctx-setup / ctx-config",
     async () => {
       await setup(OBJ_SIMPLE);

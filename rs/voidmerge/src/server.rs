@@ -410,6 +410,116 @@ impl Server {
         Ok(())
     }
 
+    /// List metadata for a full system backup (sysadmin).
+    ///
+    /// This is a global list across every context, streaming in
+    /// `created_gt`/`limit` pages that follow the same continuation rules as
+    /// [`Self::obj_list`]. The `s/` sys-prefix (sysadmin tokens) is excluded so
+    /// credentials are never included in a backup.
+    pub async fn obj_backup_list(
+        &self,
+        token: Arc<str>,
+        created_gt: f64,
+        limit: u32,
+    ) -> Result<Vec<crate::obj::ObjMeta>> {
+        self.check_sysadmin(&token)?;
+
+        tracing::trace!(request = "obj_backup_list", ?created_gt, ?limit);
+
+        let mut created_gt = if created_gt.is_finite() {
+            created_gt
+        } else {
+            f64::MIN
+        };
+
+        let mut out = Vec::new();
+
+        // `s/s/setup` is the only `s/` object today, but loop so that a page
+        // which is entirely filtered out can never be returned as empty (which
+        // would make a client stop early).
+        while (out.len() as u32) < limit {
+            let remaining = limit - out.len() as u32;
+            let page = self
+                .runtime
+                .runtime()
+                .obj()?
+                .list("", created_gt, remaining)
+                .await?;
+
+            if page.is_empty() {
+                break;
+            }
+
+            let mut max_created = created_gt;
+            for meta in page {
+                let cs = meta.created_secs();
+                if cs > max_created {
+                    max_created = cs;
+                }
+                if meta.sys_prefix() != crate::obj::ObjMeta::SYS_SETUP {
+                    out.push(meta);
+                }
+            }
+
+            if max_created <= created_gt {
+                break;
+            }
+            created_gt = max_created;
+        }
+
+        Ok(out)
+    }
+
+    /// Get a single object for a full system backup (sysadmin).
+    pub async fn obj_backup_get(
+        &self,
+        token: Arc<str>,
+        meta: crate::obj::ObjMeta,
+    ) -> Result<(crate::obj::ObjMeta, bytes::Bytes)> {
+        self.check_sysadmin(&token)?;
+
+        if meta.sys_prefix() == crate::obj::ObjMeta::SYS_SETUP {
+            return Err(Error::not_found("sysadmin tokens are not backed up"));
+        }
+
+        tracing::trace!(request = "obj_backup_get", ?meta);
+
+        self.runtime.runtime().obj()?.get(meta).await
+    }
+
+    /// Put a single object during a full system restore (sysadmin).
+    ///
+    /// Writes *directly* to the store: this is a byte-exact restore, so no
+    /// context check is performed and `created`/`expires` are preserved
+    /// verbatim. The `s/` sys-prefix is rejected so a crafted archive cannot
+    /// overwrite sysadmin tokens.
+    pub async fn obj_backup_put(
+        &self,
+        token: Arc<str>,
+        meta: crate::obj::ObjMeta,
+        data: bytes::Bytes,
+    ) -> Result<crate::obj::ObjMeta> {
+        self.check_sysadmin(&token)?;
+
+        if meta.sys_prefix() == crate::obj::ObjMeta::SYS_SETUP {
+            return Err(Error::invalid("refusing to restore sysadmin tokens"));
+        }
+
+        tracing::trace!(
+            request = "obj_backup_put",
+            ?meta,
+            data_len = ?data.len()
+        );
+
+        self.runtime
+            .runtime()
+            .obj()?
+            .put(meta.clone(), data)
+            .await?;
+
+        Ok(meta)
+    }
+
     /// List metadata from the object store.
     pub async fn obj_list(
         &self,

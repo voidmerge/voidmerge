@@ -33,6 +33,7 @@ serde = { workspace = true, features = [ "derive", "rc" ] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 sysinfo = { workspace = true, optional = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [ "sync", "fs", "rt", "io-util" ] }
 tower-http = { workspace = true, optional = true, features = [ "cors" ] }

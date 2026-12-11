@@ -18,10 +18,14 @@ The initial implementation covers the non-server commands:
 - `obj-list` — list objects in a context store (ctxadmin).
 - `obj-get` — get an object from a context store (ctxadmin).
 - `obj-put` — put an object into a context store (ctxadmin).
+- `obj-backup-stream` — stream a full server backup as tar to stdout (sysadmin).
+- `obj-restore-stream` — restore a full server backup from tar on stdin
+  (sysadmin).
 - `version`, `help`.
 
 `serve` and `test` are intentionally not implemented (they require the Rust
-server runtime); the backup/restore commands are deferred.
+server runtime); the local-zip `obj-backup-full`/`obj-restore-full` commands are
+deferred.
 
 Run `vm <command> --help` for options. Every option can also be supplied via
 the documented `VM_*` environment variable.

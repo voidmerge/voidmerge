@@ -22,7 +22,7 @@ const MSGPACK = "application/msgpack";
  * `msgpackr` returns a view over a possibly-shared buffer; Hono's `c.body`
  * requires a `Uint8Array<ArrayBuffer>`.
  */
-function toBody(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+export function toBody(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
   out.set(bytes);
   return out;
@@ -73,7 +73,7 @@ function queryNum(name: string, raw: string | undefined, def: number): number {
  * `limit` is clamped to `0..=1000` and floored, matching `ObjListQuery` in
  * `rs/voidmerge/src/http_server.rs`.
  */
-function listQuery(c: Context<{ Bindings: Env }>): {
+export function listQuery(c: Context<{ Bindings: Env }>): {
   createdGt: number;
   limit: number;
 } {

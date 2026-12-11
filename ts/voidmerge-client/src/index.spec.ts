@@ -83,6 +83,65 @@ describe("voidmerge-client", () => {
   );
 
   it(
+    "backup list, get, put",
+    async () => {
+      await setup("obj-simple");
+
+      const { meta } = await VM.objPut({
+        url: test.url,
+        token: "test",
+        ctx: "test",
+        appPath: "alice",
+        data: new TextEncoder().encode("hello"),
+      });
+
+      const { metaList } = await VM.objBackupList({
+        url: test.url,
+        token: "test",
+      });
+      expect(metaList).toContain(meta);
+
+      const got = await VM.objBackupGet({
+        url: test.url,
+        token: "test",
+        meta,
+      });
+      expect(got.meta).toEqual(meta);
+      expect(new TextDecoder().decode(got.data)).toEqual("hello");
+
+      const restored = meta.replace("/alice/", "/alice2/");
+      const put = await VM.objBackupPut({
+        url: test.url,
+        token: "test",
+        meta: restored,
+        data: got.data,
+      });
+      expect(put.meta).toEqual(restored);
+
+      const { meta: meta2, data } = await VM.objGet({
+        url: test.url,
+        token: "test",
+        ctx: "test",
+        appPath: "alice2",
+      });
+      expect(meta2).toEqual(restored);
+      expect(new TextDecoder().decode(data)).toEqual("hello");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "backup requires a sysadmin token",
+    async () => {
+      await setup("obj-simple");
+      await expect(
+        VM.objBackupList({ url: test.url, token: "nope" }),
+      ).rejects.toBeDefined();
+    },
+    TIMEOUT,
+  );
+
+  it(
     "simple msg",
     async () => {
       await setup("msg-simple");
