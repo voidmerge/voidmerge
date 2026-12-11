@@ -517,8 +517,13 @@ async fn js_mem_quota() {
     .await
     .unwrap();
 
+    // Use a generous timeout: this test is about *memory* enforcement, and
+    // the monitor checks the call timeout before the memory quota. On a
+    // loaded CI runner, filling the 12 MiB heap can take longer than a tight
+    // deadline, in which case the timeout would win the race and produce a
+    // "timed out" error instead of the "terminated" we assert below.
     let res = j
-        .call("bob", 42, std::time::Duration::from_millis(10))
+        .call("bob", 42, std::time::Duration::from_secs(10))
         .await
         .unwrap_err();
 
