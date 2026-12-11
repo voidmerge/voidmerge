@@ -4,7 +4,7 @@ import { DEFAULT_HEAP_BYTES, runCodeConfig, runCron } from "./fn-runner.js";
 import {
   reportStripe,
   SCHEDULER_NAME,
-  type MeterName,
+  type MeterEntry,
   type MeterSnapshot,
   type StripeUsageConfig,
 } from "./meter.js";
@@ -35,24 +35,28 @@ const MIN_INTERVAL_SECS = 60;
  * How often the object store is pruned, in seconds.
  *
  * Mirrors the intent of `ObjFile`'s periodic prune task
- * (`rs/voidmerge/src/obj/obj_file.rs`), coarsened to the scheduler's cadence.
+ * (`rs/voidmerge/src/obj/obj_file.rs`), coarsened to the idle baseline so a
+ * fully idle deployment wakes at most every 5 minutes.
  */
-const PRUNE_SECS = 60;
+const PRUNE_SECS = 300;
 
 /**
  * How often the context list is re-read from D1, in seconds.
  *
  * Bounds discovery of contexts written out of band (the normal create/config
- * path pokes {@link Scheduler.invalidate} directly).
+ * path pokes {@link Scheduler.invalidate} directly). Coarsened to the idle
+ * baseline; an explicit poke still wakes the scheduler immediately.
  */
-const REFRESH_SECS = 60;
+const REFRESH_SECS = 300;
 
 /**
  * How often object storage is sampled into the `obj_store_byte_min` meter, in
- * seconds. Mirrors the ~60s sampling in `ObjFile`
- * (`rs/voidmerge/src/obj/obj_file.rs`).
+ * seconds. Mirrors `ObjFile`'s sampling task
+ * (`rs/voidmerge/src/obj/obj_file.rs`), coarsened to the idle baseline. The
+ * sample integrates over the actual elapsed window, so a coarser cadence does
+ * not change the metered quantity.
  */
-const STORE_SAMPLE_SECS = 60;
+const STORE_SAMPLE_SECS = 300;
 
 /**
  * How often accumulated meters are reported to Stripe, in seconds.
@@ -70,6 +74,13 @@ const REPORT_SECS = 60 * 5;
 const MAX_CRON_PER_TICK = 64;
 
 /**
+ * How long to wait before re-attempting code-config resolution after a failure,
+ * in seconds. A broken context is thus retried at most every 5 minutes rather
+ * than every tick.
+ */
+const RESOLVE_BACKOFF_SECS = 300;
+
+/**
  * Page size for Durable Object storage listing.
  */
 const PAGE = 1000;
@@ -77,15 +88,39 @@ const PAGE = 1000;
 /**
  * Storage key prefixes/keys.
  */
-const IV = "iv:"; // iv:{ctx}          -> resolved cron interval secs (0 = none)
-const LAST = "last:"; // last:{ctx}          -> last cron run, epoch secs
+const IV = "iv:"; // iv:{ctx}          -> { iv, last } (see IntervalEntry)
 const DIRTY = "dirty:"; // dirty:{ctx}         -> needs re-resolution
+const RESOLVE_FAIL = "resolve-fail:"; // resolve-fail:{ctx}  -> last failure, epoch secs
 const LAST_PRUNE = "lastPrune"; // last prune, epoch secs
 const LAST_REFRESH = "lastRefresh"; // last ctx-list refresh, epoch secs
-const METER = "meter:"; // meter:{ctx}:{name} -> accumulated meter value
 const STRIPE_CONFIG = "stripeConfig"; // the StripeUsageConfig document
 const LAST_REPORT = "lastReport"; // last stripe report, epoch secs
 const LAST_STORE_SAMPLE = "lastStoreSample"; // last storage sample, epoch secs
+
+/**
+ * The per-context cron state held in the `iv:{ctx}` row.
+ *
+ * `last` lives here rather than in a separate `last:{ctx}` row so a single
+ * `iv:` listing yields both, removing N per-tick reads.
+ */
+interface IntervalEntry {
+  /** Resolved cron interval in seconds (0 = no cron). */
+  iv: number;
+  /** Last cron run, epoch seconds. */
+  last: number;
+}
+
+/**
+ * The storage state a single tick reads once and threads through its phases.
+ */
+interface TickState {
+  /** `iv:{ctx}` entries, keyed by context name. */
+  ivs: Map<string, IntervalEntry>;
+  lastRefresh: number;
+  lastPrune: number;
+  lastSample: number;
+  lastReport: number;
+}
 
 /**
  * Round a time (epoch seconds) up to the next 60s boundary.
@@ -119,6 +154,16 @@ interface LoopbackExports {
  * least {@link MIN_INTERVAL_SECS}.
  */
 export class Scheduler extends DurableObject<Env> {
+  /**
+   * In-memory meter accumulator, keyed `"{ctx}:{meter}"`.
+   *
+   * Increments are buffered here instead of being written through to storage
+   * on every event (which costs a read and a write unit each), and flushed into
+   * the report snapshot by {@link #reportMeters}. Eviction loses unwritten
+   * values, which only under-reports; that is in-budget.
+   */
+  #meterCache = new Map<string, number>();
+
   /**
    * Construct the scheduler and make sure an alarm is armed.
    */
@@ -166,24 +211,42 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   /**
-   * Increment an accumulated meter for a context.
+   * Accumulate one or more meter increments for a context.
    *
    * Called fire-and-forget by the instrumentation in `fn-runner.ts` and the
-   * object/function handlers. The Durable Object is single-threaded, so the
+   * object/function handlers. Values are held in {@link #meterCache} (no
+   * storage write), so the Durable Object is single-threaded and the
    * read-modify-write is not racy. Lost updates (eviction, dropped promise)
    * only under-report, which is acceptable.
    */
-  async recordMeter(
-    ctxName: string,
-    meter: MeterName,
-    value: number,
-  ): Promise<void> {
-    if (!Number.isFinite(value) || value <= 0) {
-      return;
+  async recordMeters(ctxName: string, entries: MeterEntry[]): Promise<void> {
+    for (const { meter, value } of entries) {
+      if (!Number.isFinite(value) || value <= 0) {
+        continue;
+      }
+      const key = `${ctxName}:${meter}`;
+      this.#meterCache.set(key, (this.#meterCache.get(key) ?? 0) + value);
     }
-    const key = `${METER}${ctxName}:${meter}`;
-    const current = (await this.ctx.storage.get<number>(key)) ?? 0;
-    await this.ctx.storage.put(key, current + value);
+  }
+
+  /**
+   * A snapshot of the currently accumulated (unreported) meters.
+   *
+   * Exposed as an observability/test seam; `#reportMeters` consumes the same
+   * shape. Does not clear the buffer.
+   */
+  getMeterSnapshot(): MeterSnapshot {
+    const snapshot: MeterSnapshot = {};
+    for (const [key, value] of this.#meterCache) {
+      const idx = key.lastIndexOf(":");
+      if (idx < 0) {
+        continue;
+      }
+      const ctxName = key.slice(0, idx);
+      const meter = key.slice(idx + 1);
+      (snapshot[ctxName] ??= {})[meter] = value;
+    }
+    return snapshot;
   }
 
   /**
@@ -226,13 +289,26 @@ export class Scheduler extends DurableObject<Env> {
    * Exposed as a deterministic time seam for tests.
    */
   async tick(now: number): Promise<void> {
-    await this.#refresh(now);
-    await this.#resolveDirty(now);
-    await this.#runDue(now);
-    await this.#prune(now);
-    await this.#sampleStorage(now);
-    await this.#reportMeters(now);
-    await this.#arm(now);
+    // Read the storage state a tick needs exactly once, then thread it through
+    // every phase (updating the in-memory copy as work happens) so phases do
+    // not re-list or re-get.
+    const state: TickState = {
+      ivs: await this.#readIntervals(),
+      lastRefresh: await this.#readSecs(LAST_REFRESH),
+      lastPrune: await this.#readSecs(LAST_PRUNE),
+      lastSample: await this.#readSecs(LAST_STORE_SAMPLE),
+      lastReport: await this.#readSecs(LAST_REPORT),
+    };
+
+    await this.#refresh(now, state);
+    await this.#resolveDirty(now, state);
+    await this.#runDue(now, state);
+    await this.#prune(now, state);
+    // Report before sampling: the storage sample opens a new window and is
+    // reported on the following cycle, so report and sample may share a cadence.
+    await this.#reportMeters(now, state);
+    await this.#sampleStorage(now, state);
+    await this.#arm(now, state);
   }
 
   /**
@@ -283,23 +359,43 @@ export class Scheduler extends DurableObject<Env> {
     return out;
   }
 
+  /** Read a numeric storage value, defaulting to 0. */
+  async #readSecs(key: string): Promise<number> {
+    const raw = await this.ctx.storage.get<number>(key);
+    return typeof raw === "number" ? raw : 0;
+  }
+
+  /** Read every `iv:{ctx}` row into a context-keyed map. */
+  async #readIntervals(): Promise<Map<string, IntervalEntry>> {
+    const out = new Map<string, IntervalEntry>();
+    for (const [key, value] of await this.#entries(IV)) {
+      const entry = value as Partial<IntervalEntry> | undefined;
+      out.set(key.slice(IV.length), {
+        iv: typeof entry?.iv === "number" ? entry.iv : 0,
+        last: typeof entry?.last === "number" ? entry.last : 0,
+      });
+    }
+    return out;
+  }
+
+  /** Persist one context's interval entry. */
+  async #putInterval(ctxName: string, entry: IntervalEntry): Promise<void> {
+    await this.ctx.storage.put(IV + ctxName, entry);
+  }
+
   /**
    * Re-read the context list and mark any newly-seen context dirty.
    */
-  async #refresh(now: number): Promise<void> {
-    const lastRaw = await this.ctx.storage.get<number>(LAST_REFRESH);
-    const last = typeof lastRaw === "number" ? lastRaw : 0;
-    if (now - last < REFRESH_SECS) {
+  async #refresh(now: number, state: TickState): Promise<void> {
+    if (now - state.lastRefresh < REFRESH_SECS) {
       return;
     }
+    state.lastRefresh = now;
     await this.ctx.storage.put(LAST_REFRESH, now);
 
     const ctxs = await listCtxAll(this.#store());
-    const known = new Set(
-      [...(await this.#entries(IV)).keys()].map((key) => key.slice(IV.length)),
-    );
     for (const ctxName of ctxs) {
-      if (!known.has(ctxName)) {
+      if (!state.ivs.has(ctxName)) {
         await this.ctx.storage.put(DIRTY + ctxName, true);
       }
     }
@@ -308,26 +404,46 @@ export class Scheduler extends DurableObject<Env> {
   /**
    * Resolve the interval for every dirty context.
    */
-  async #resolveDirty(now: number): Promise<void> {
+  async #resolveDirty(now: number, state: TickState): Promise<void> {
     const dirty = await this.#entries(DIRTY);
     for (const key of dirty.keys()) {
       const ctxName = key.slice(DIRTY.length);
-      await this.#resolve(ctxName, now);
-      await this.ctx.storage.delete(key);
+      const resolved = await this.#resolve(ctxName, now, state);
+      // On failure the marker is kept so the context is retried (subject to the
+      // backoff) instead of being silently forgotten.
+      if (resolved) {
+        await this.ctx.storage.delete(key);
+      }
     }
   }
 
   /**
    * Run `codeConfig` for one context and cache its interval.
+   *
+   * @returns true when the context was resolved (success, or no config), so the
+   * caller may clear its dirty marker; false when the attempt is backing off
+   * from a recent failure.
    */
-  async #resolve(ctxName: string, now: number): Promise<void> {
+  async #resolve(
+    ctxName: string,
+    now: number,
+    state: TickState,
+  ): Promise<boolean> {
+    const failKey = RESOLVE_FAIL + ctxName;
+    const lastFail = await this.ctx.storage.get<number>(failKey);
+    if (typeof lastFail === "number" && now - lastFail < RESOLVE_BACKOFF_SECS) {
+      // Still within the backoff window: do not spin up the worker.
+      return false;
+    }
+
+    let entry: IntervalEntry;
     try {
       const [config, setup] = await Promise.all([
         getCtxConfig(this.#store(), ctxName),
         getCtxSetup(this.#store(), ctxName),
       ]);
       if (config === null) {
-        await this.ctx.storage.put(IV + ctxName, 0);
+        entry = { iv: 0, last: now };
       } else {
         const secs = await runCodeConfig({
           env: this.env,
@@ -337,23 +453,29 @@ export class Scheduler extends DurableObject<Env> {
           timeoutSecs: setup?.t ?? 10.0,
           heapBytes: setup?.h ?? DEFAULT_HEAP_BYTES,
         });
-        await this.ctx.storage.put(IV + ctxName, secs ?? 0);
+        entry = { iv: secs ?? 0, last: now };
       }
+      await this.ctx.storage.delete(failKey);
     } catch (err) {
       console.error(`scheduler: code config failed for ${ctxName}`, err);
-      await this.ctx.storage.put(IV + ctxName, 0);
+      entry = { iv: 0, last: now };
+      await this.ctx.storage.put(failKey, now);
+      state.ivs.set(ctxName, entry);
+      await this.#putInterval(ctxName, entry);
+      return false;
     }
-    await this.ctx.storage.put(LAST + ctxName, now);
+    state.ivs.set(ctxName, entry);
+    await this.#putInterval(ctxName, entry);
+    return true;
   }
 
   /**
    * Run `cronReq` for every context whose next-due time has passed.
    */
-  async #runDue(now: number): Promise<void> {
-    const ivs = await this.#entries(IV);
+  async #runDue(now: number, state: TickState): Promise<void> {
     let ran = 0;
-    for (const [key, value] of ivs) {
-      const iv = value as number;
+    for (const [ctxName, entry] of state.ivs) {
+      const iv = entry.iv;
       if (typeof iv !== "number" || iv <= 0) {
         continue;
       }
@@ -361,13 +483,10 @@ export class Scheduler extends DurableObject<Env> {
         // Remaining due work re-arms for ~now (see #arm), draining over ticks.
         break;
       }
-      const ctxName = key.slice(IV.length);
-      const lastRaw = await this.ctx.storage.get<number>(LAST + ctxName);
-      const last = typeof lastRaw === "number" ? lastRaw : 0;
-      if (bucketCeil(last + Math.max(iv, MIN_INTERVAL_SECS)) > now) {
+      if (bucketCeil(entry.last + Math.max(iv, MIN_INTERVAL_SECS)) > now) {
         continue;
       }
-      await this.#runCtxCron(ctxName, now);
+      await this.#runCtxCron(ctxName, now, state);
       ran++;
     }
   }
@@ -375,14 +494,20 @@ export class Scheduler extends DurableObject<Env> {
   /**
    * Run one context's cron handler.
    */
-  async #runCtxCron(ctxName: string, now: number): Promise<void> {
+  async #runCtxCron(
+    ctxName: string,
+    now: number,
+    state: TickState,
+  ): Promise<void> {
     try {
       const [config, setup] = await Promise.all([
         getCtxConfig(this.#store(), ctxName),
         getCtxSetup(this.#store(), ctxName),
       ]);
       if (config === null) {
-        await this.ctx.storage.put(IV + ctxName, 0);
+        const entry = { iv: 0, last: now };
+        state.ivs.set(ctxName, entry);
+        await this.#putInterval(ctxName, entry);
         return;
       }
       await runCron({
@@ -397,18 +522,19 @@ export class Scheduler extends DurableObject<Env> {
       console.error(`scheduler: cron failed for ${ctxName}`, err);
     }
     // Stamp even on failure so a broken context cannot hot-loop.
-    await this.ctx.storage.put(LAST + ctxName, now);
+    const entry = { iv: state.ivs.get(ctxName)?.iv ?? 0, last: now };
+    state.ivs.set(ctxName, entry);
+    await this.#putInterval(ctxName, entry);
   }
 
   /**
    * Prune expired objects when the cadence has elapsed.
    */
-  async #prune(now: number): Promise<void> {
-    const lastRaw = await this.ctx.storage.get<number>(LAST_PRUNE);
-    const last = typeof lastRaw === "number" ? lastRaw : 0;
-    if (now - last < PRUNE_SECS) {
+  async #prune(now: number, state: TickState): Promise<void> {
+    if (now - state.lastPrune < PRUNE_SECS) {
       return;
     }
+    state.lastPrune = now;
     await this.ctx.storage.put(LAST_PRUNE, now);
     try {
       await objPrune(this.#store(), now);
@@ -424,12 +550,12 @@ export class Scheduler extends DurableObject<Env> {
    * minutes elapsed since the previous sample. The first sample only records
    * the timestamp (there is no elapsed window yet).
    */
-  async #sampleStorage(now: number): Promise<void> {
-    const lastRaw = await this.ctx.storage.get<number>(LAST_STORE_SAMPLE);
-    const last = typeof lastRaw === "number" ? lastRaw : 0;
+  async #sampleStorage(now: number, state: TickState): Promise<void> {
+    const last = state.lastSample;
     if (now - last < STORE_SAMPLE_SECS) {
       return;
     }
+    state.lastSample = now;
     await this.ctx.storage.put(LAST_STORE_SAMPLE, now);
 
     // The first sample has no window to integrate over.
@@ -444,11 +570,9 @@ export class Scheduler extends DurableObject<Env> {
     try {
       const byCtx = await objMeter(this.#store());
       for (const [ctxName, bytes] of Object.entries(byCtx)) {
-        await this.recordMeter(
-          ctxName,
-          "obj_store_byte_min",
-          Math.floor(bytes * diffMin),
-        );
+        await this.recordMeters(ctxName, [
+          { meter: "obj_store_byte_min", value: Math.floor(bytes * diffMin) },
+        ]);
       }
     } catch (err) {
       console.error("scheduler: storage meter failed", err);
@@ -463,33 +587,21 @@ export class Scheduler extends DurableObject<Env> {
    * Contexts absent from the configuration are dropped, matching the Rust
    * hook's `HashMap::take` semantics.
    */
-  async #reportMeters(now: number): Promise<void> {
-    const lastRaw = await this.ctx.storage.get<number>(LAST_REPORT);
-    const last = typeof lastRaw === "number" ? lastRaw : 0;
+  async #reportMeters(now: number, state: TickState): Promise<void> {
+    const last = state.lastReport;
     if (last > 0 && now - last < REPORT_SECS) {
       return;
     }
+    state.lastReport = now;
     await this.ctx.storage.put(LAST_REPORT, now);
 
-    const snapshot: MeterSnapshot = {};
-    const entries = await this.#entries(METER);
-    if (entries.size === 0) {
+    // Snapshot and clear in one step: the buffer is consumed on the cadence
+    // even when no Stripe configuration is set, so it cannot grow unbounded.
+    const snapshot = this.getMeterSnapshot();
+    this.#meterCache.clear();
+    if (Object.keys(snapshot).length === 0) {
       return;
     }
-
-    const keys: string[] = [];
-    for (const [key, value] of entries) {
-      keys.push(key);
-      const rest = key.slice(METER.length);
-      const idx = rest.lastIndexOf(":");
-      if (idx < 0) {
-        continue;
-      }
-      const ctxName = rest.slice(0, idx);
-      const meter = rest.slice(idx + 1);
-      (snapshot[ctxName] ??= {})[meter] = typeof value === "number" ? value : 0;
-    }
-    await this.ctx.storage.delete(keys);
 
     let config: StripeUsageConfig | null;
     try {
@@ -516,35 +628,34 @@ export class Scheduler extends DurableObject<Env> {
    * delayed past its cadence even if {@link REFRESH_SECS} or a context's cron
    * interval is larger.
    */
-  async #arm(now: number): Promise<void> {
+  async #arm(now: number, state?: TickState): Promise<void> {
     // Cap the base at the report cadence, not just the refresh cadence.
     let next = now + Math.min(REFRESH_SECS, REPORT_SECS);
 
-    const ivs = await this.#entries(IV);
-    for (const [key, value] of ivs) {
-      const iv = value as number;
+    const ivs = state ? state.ivs : await this.#readIntervals();
+    for (const entry of ivs.values()) {
+      const iv = entry.iv;
       if (typeof iv !== "number" || iv <= 0) {
         continue;
       }
-      const ctxName = key.slice(IV.length);
-      const lastRaw = await this.ctx.storage.get<number>(LAST + ctxName);
-      const last = typeof lastRaw === "number" ? lastRaw : 0;
-      const due = bucketCeil(last + Math.max(iv, MIN_INTERVAL_SECS));
+      const due = bucketCeil(entry.last + Math.max(iv, MIN_INTERVAL_SECS));
       if (due < next) {
         next = due;
       }
     }
 
-    const lastPruneRaw = await this.ctx.storage.get<number>(LAST_PRUNE);
-    const lastPrune = typeof lastPruneRaw === "number" ? lastPruneRaw : 0;
+    const lastPrune = state
+      ? state.lastPrune
+      : await this.#readSecs(LAST_PRUNE);
     const pruneDue = lastPrune + PRUNE_SECS;
     if (pruneDue < next) {
       next = pruneDue;
     }
 
     // Schedule a due (or overdue) meter report.
-    const lastReportRaw = await this.ctx.storage.get<number>(LAST_REPORT);
-    const lastReport = typeof lastReportRaw === "number" ? lastReportRaw : 0;
+    const lastReport = state
+      ? state.lastReport
+      : await this.#readSecs(LAST_REPORT);
     const reportDue =
       lastReport > 0 ? lastReport + REPORT_SECS : now + REPORT_SECS;
     if (reportDue < next) {

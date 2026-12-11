@@ -104,11 +104,28 @@ export async function objPut(
     return;
   }
 
+  // Read the incumbent before touching R2. Because keys are content-addressed
+  // (the meta string is part of the hash), an identical repeat would re-`put`
+  // the very same blob; skip R2 entirely when the stored meta or key matches.
+  const existing = await store.db
+    .prepare(
+      "SELECT meta, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+    )
+    .bind(sysPrefix, ctx, appPath)
+    .first<{ meta: ObjMeta; r2_key: string | null }>();
+
+  // Exact idempotent repeat: the upsert below would no-op, so return early.
+  if (existing !== null && existing.meta === meta) {
+    return;
+  }
+
   // Empty payloads are not written to R2; their `r2_key` stays NULL.
   let key: string | null = null;
   if (byteLength > 0) {
     key = await objKey(meta, data);
-    await store.bucket.put(key, data);
+    if (existing === null || existing.r2_key !== key) {
+      await store.bucket.put(key, data);
+    }
   }
 
   const [old, upsert] = await store.db.batch<Record<string, unknown>>([
@@ -216,15 +233,33 @@ export async function objRm(store: ObjStore, meta: ObjMeta): Promise<void> {
 }
 
 /**
+ * The parsed identity of the objects to list.
+ *
+ * `appPathPrefix` is a string prefix of `app_path` (which, per `parseObjMeta`,
+ * never contains `/`); an empty prefix lists every app path for the context.
+ */
+export interface ObjListPrefix {
+  sysPrefix: string;
+  ctx: string;
+  appPathPrefix: string;
+}
+
+/**
  * List object metadata paths ordered by `created` seconds, ascending.
  *
  * Mirrors `MemIndex::list`, including the boundary-tie rule: all items sharing
  * the `limit`-th item's `created_secs` are returned, even if that exceeds
  * `limit`, so a `created_gt` continuation token cannot skip them.
+ *
+ * Filtering is expressed entirely in primary-key terms
+ * (`sys_prefix = ? AND ctx = ? AND app_path >= ? AND app_path < ?`), so it uses
+ * `obj_ctx_app_idx` rather than scanning `obj`. The `app_path` range is
+ * `[appPathPrefix, appPathPrefix ‖ "\uffff")`; with an empty prefix this is
+ * `["", "\uffff")`, i.e. every app path.
  */
 export async function objList(
   store: ObjStore,
-  prefix: string,
+  prefix: ObjListPrefix,
   createdGt: number,
   limit: number,
 ): Promise<ObjMeta[]> {
@@ -234,15 +269,22 @@ export async function objList(
     return [];
   }
 
+  const { sysPrefix, ctx, appPathPrefix } = prefix;
+  // `safeStr` restricts app paths to ASCII, so `\uffff` is a safe exclusive
+  // upper bound for "starts with appPathPrefix".
+  const appLower = appPathPrefix;
+  const appUpper = `${appPathPrefix}\uffff`;
+
   // `created` of the `limit`-th matching row; null when fewer than `limit`
   // rows match (in which case every match is returned).
   const boundary = await store.db
     .prepare(
       `SELECT created FROM obj
-       WHERE created > ? AND substr(meta, 1, length(?)) = ?
+       WHERE created > ? AND sys_prefix = ? AND ctx = ?
+         AND app_path >= ? AND app_path < ?
        ORDER BY created ASC LIMIT 1 OFFSET ?`,
     )
-    .bind(gt, prefix, prefix, max - 1)
+    .bind(gt, sysPrefix, ctx, appLower, appUpper, max - 1)
     .first<{ created: number }>();
 
   const cutoff = boundary ? boundary.created : null;
@@ -250,11 +292,12 @@ export async function objList(
   const res = await store.db
     .prepare(
       `SELECT meta FROM obj
-       WHERE created > ? AND substr(meta, 1, length(?)) = ?
+       WHERE created > ? AND sys_prefix = ? AND ctx = ?
+         AND app_path >= ? AND app_path < ?
          AND (? IS NULL OR created <= ?)
        ORDER BY created ASC`,
     )
-    .bind(gt, prefix, prefix, cutoff, cutoff)
+    .bind(gt, sysPrefix, ctx, appLower, appUpper, cutoff, cutoff)
     .all<{ meta: ObjMeta }>();
 
   return res.results.map((r) => r.meta);

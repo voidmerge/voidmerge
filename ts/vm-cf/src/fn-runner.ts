@@ -1,6 +1,6 @@
 import type { CtxConfig } from "@voidmerge/voidmerge-types";
 import { internalServerError } from "./errors.js";
-import { recordMeter } from "./meter.js";
+import { recordMeter, recordMeters, type MeterEntry } from "./meter.js";
 
 /**
  * Compatibility date used for dynamically loaded workers.
@@ -326,8 +326,16 @@ function toResponse(raw: unknown): Response {
  * The worker is cached by a content-derived key and has no outbound network
  * access. Its only capabilities are the ctx-scoped {@link VmOps} stub and the
  * context's code environment.
+ *
+ * Returns the raw guest response plus the `fn_mib_milli` charge for this exec
+ * (function memory * duration, mirroring `JsExecMeter` in `js.rs`: the heap is
+ * charged for at least 100ms). Metering is left to the caller so `runFn` can
+ * batch it with egress into one DO round trip.
  */
-async function invoke(input: SandboxInput, req: unknown): Promise<unknown> {
+async function invoke(
+  input: SandboxInput,
+  req: unknown,
+): Promise<{ raw: unknown; fnMibMilli: number }> {
   const { env, ops, ctx, config, timeoutSecs, heapBytes } = input;
 
   const name = await cacheKey(ctx, config, timeoutSecs);
@@ -340,21 +348,22 @@ async function invoke(input: SandboxInput, req: unknown): Promise<unknown> {
   const start = performance.now();
   const raw = await entry.invoke(req);
 
-  // Meter function memory * duration, mirroring `JsExecMeter` (`js.rs`): the
-  // heap is charged for at least 100ms. This wraps every exec kind.
   const elapsed = performance.now() - start;
   const ms = elapsed < 100 ? 100 : elapsed;
-  const meterPromise = recordMeter(
-    env,
-    ctx,
-    "fn_mib_milli",
-    Math.floor((heapBytes * ms) / 1048576),
-  );
-  if (meterPromise) {
-    input.waitUntil?.(meterPromise);
-  }
+  const fnMibMilli = Math.floor((heapBytes * ms) / 1048576);
 
-  return raw;
+  return { raw, fnMibMilli };
+}
+
+/**
+ * Charge `fn_mib_milli` for one exec, keeping the fire-and-forget update alive
+ * when the caller supplied a `waitUntil`.
+ */
+function meterFn(input: SandboxInput, fnMibMilli: number): void {
+  const promise = recordMeter(input.env, input.ctx, "fn_mib_milli", fnMibMilli);
+  if (promise) {
+    input.waitUntil?.(promise);
+  }
 }
 
 /**
@@ -362,13 +371,16 @@ async function invoke(input: SandboxInput, req: unknown): Promise<unknown> {
  */
 export async function runFn(input: RunFnInput): Promise<Response> {
   const { method, path, headers, body } = input;
-  const raw = await invoke(input, {
+  const { raw, fnMibMilli } = await invoke(input, {
     type: "fnReq",
     method,
     path,
     body,
     headers,
   });
+
+  // Charge function memory and response egress in a single DO round trip.
+  const entries: MeterEntry[] = [{ meter: "fn_mib_milli", value: fnMibMilli }];
 
   // Meter egress: response body + header name/value bytes, mirroring
   // `Server::fn_req` (`server.rs`).
@@ -387,16 +399,13 @@ export async function runFn(input: RunFnInput): Promise<Response> {
           }
         }
       }
-      const meterPromise = recordMeter(
-        input.env,
-        input.ctx,
-        "egress_byte",
-        egress,
-      );
-      if (meterPromise) {
-        input.waitUntil?.(meterPromise);
-      }
+      entries.push({ meter: "egress_byte", value: egress });
     }
+  }
+
+  const meterPromise = recordMeters(input.env, input.ctx, entries);
+  if (meterPromise) {
+    input.waitUntil?.(meterPromise);
   }
 
   return toResponse(raw);
@@ -421,11 +430,12 @@ export interface RunObjCheckInput extends SandboxInput {
  * caller can store a context object without the context having approved it.
  */
 export async function runObjCheck(input: RunObjCheckInput): Promise<void> {
-  const raw = await invoke(input, {
+  const { raw, fnMibMilli } = await invoke(input, {
     type: "objCheckReq",
     meta: input.meta,
     data: input.data,
   });
+  meterFn(input, fnMibMilli);
   if (raw === null || typeof raw !== "object") {
     throw internalServerError("invalid object check response");
   }
@@ -448,7 +458,8 @@ export async function runObjCheck(input: RunObjCheckInput): Promise<void> {
  * the timer-path equivalent of {@link runFn}. Throws when the guest fails.
  */
 export async function runCron(input: SandboxInput): Promise<void> {
-  const raw = await invoke(input, { type: "cronReq" });
+  const { raw, fnMibMilli } = await invoke(input, { type: "cronReq" });
+  meterFn(input, fnMibMilli);
   if (raw === null || typeof raw !== "object") {
     throw internalServerError("invalid cron response");
   }
@@ -475,7 +486,8 @@ export async function runCron(input: SandboxInput): Promise<void> {
 export async function runCodeConfig(
   input: SandboxInput,
 ): Promise<number | null> {
-  const raw = await invoke(input, { type: "codeConfigReq" });
+  const { raw, fnMibMilli } = await invoke(input, { type: "codeConfigReq" });
+  meterFn(input, fnMibMilli);
   if (raw === null || typeof raw !== "object") {
     throw internalServerError("invalid code config response");
   }

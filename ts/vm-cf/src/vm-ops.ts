@@ -129,10 +129,13 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
     createdGt: number;
     limit: number;
   }): Promise<{ metaList: string[] }> {
-    const prefix = `c/${this.#ctx()}/${input.appPathPrefix}`;
     const metaList = await objList(
       this.#store(),
-      prefix,
+      {
+        sysPrefix: "c",
+        ctx: this.#ctx(),
+        appPathPrefix: input.appPathPrefix,
+      },
       input.createdGt,
       input.limit,
     );

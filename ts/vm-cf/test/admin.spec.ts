@@ -59,6 +59,7 @@ async function clearBucket(): Promise<void> {
 // clean slate (the migrated schema persists).
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
+  await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
   await clearBucket();
 });
 

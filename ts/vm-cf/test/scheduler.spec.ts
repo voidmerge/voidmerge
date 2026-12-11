@@ -84,6 +84,7 @@ async function countObjects(ctx: string): Promise<number> {
 
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
+  await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
   await clearBucket();
 
   // Scheduler Durable Object storage is shared across tests in this file; reset
@@ -123,14 +124,13 @@ describe("scheduler", () => {
       stub,
       async (instance, doState) => {
         await instance.tick(1000);
-        return {
-          iv: await doState.storage.get<number>("iv:" + CTX),
-          last: await doState.storage.get<number>("last:" + CTX),
-        };
+        return await doState.storage.get<{ iv: number; last: number }>(
+          "iv:" + CTX,
+        );
       },
     );
-    expect(afterResolve.iv).toBe(60);
-    expect(afterResolve.last).toBe(1000);
+    expect(afterResolve?.iv).toBe(60);
+    expect(afterResolve?.last).toBe(1000);
 
     // Not yet due: no cron object written.
     expect(await countObjects(CTX)).toBe(0);
@@ -141,6 +141,54 @@ describe("scheduler", () => {
     });
 
     expect(await countObjects(CTX)).toBe(1);
+  });
+
+  it("backs off a failing codeConfig resolution", async () => {
+    const failCtx = "fail-ctx";
+    const FAIL_CODE = `
+globalThis.vm = async (req) => {
+  if (req.type === 'codeConfigReq') {
+    throw new Error('boom');
+  }
+  throw new Error('unexpected request: ' + req.type);
+};
+`;
+    await setupCtx(failCtx, FAIL_CODE);
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    // Far-future timestamps keep the armed alarm in the future so it cannot fire
+    // on the real clock and perturb the test.
+    const T = 5_000_000_000;
+
+    // Two ticks 60s apart: the first resolves (and fails), the second is within
+    // the backoff window and must not re-run the guest.
+    await runInDurableObject(stub, async (instance) => {
+      await instance.tick(T);
+      await instance.tick(T + 60);
+    });
+
+    const failAfterBackoff = await runInDurableObject(
+      stub,
+      (_instance, doState) =>
+        doState.storage.get<number>("resolve-fail:" + failCtx),
+    );
+    // Stamped at the first failure (T), not overwritten by the skipped tick.
+    expect(failAfterBackoff).toBe(T);
+
+    const iv = await runInDurableObject(stub, (_instance, doState) =>
+      doState.storage.get<{ iv: number }>("iv:" + failCtx),
+    );
+    expect(iv?.iv).toBe(0);
+
+    // Past the 300s window the context is retried (and restamped).
+    await runInDurableObject(stub, async (instance) => {
+      await instance.tick(T + 300);
+    });
+    const failAfterRetry = await runInDurableObject(
+      stub,
+      (_instance, doState) =>
+        doState.storage.get<number>("resolve-fail:" + failCtx),
+    );
+    expect(failAfterRetry).toBe(T + 300);
   });
 
   it("runs the alarm when one has been armed", async () => {
@@ -180,20 +228,19 @@ describe("meters", () => {
    */
   const T0 = 5_000_000_000;
 
-  /** Read an accumulated meter value from scheduler storage. */
+  /** Read an accumulated meter value from the in-memory buffer. */
   async function meterValue(meter: string): Promise<number | undefined> {
     return await runInDurableObject(
       env.CRON.getByName(SCHEDULER_NAME),
-      (_instance, doState) =>
-        doState.storage.get<number>(`meter:${CTX}:${meter}`),
+      (instance) => instance.getMeterSnapshot()[CTX]?.[meter],
     );
   }
 
-  it("accumulates recorded meters in storage", async () => {
+  it("accumulates recorded meters in memory", async () => {
     const stub = env.CRON.getByName(SCHEDULER_NAME);
     await runInDurableObject(stub, async (instance) => {
-      await instance.recordMeter(CTX, "egress_byte", 10);
-      await instance.recordMeter(CTX, "egress_byte", 5);
+      await instance.recordMeters(CTX, [{ meter: "egress_byte", value: 10 }]);
+      await instance.recordMeters(CTX, [{ meter: "egress_byte", value: 5 }]);
     });
 
     expect(await meterValue("egress_byte")).toBe(15);
@@ -209,22 +256,23 @@ describe("meters", () => {
       .run();
 
     const stub = env.CRON.getByName(SCHEDULER_NAME);
-    // First tick only records the sample time; the second integrates 1 minute.
+    // First tick only records the sample time; the second integrates the
+    // elapsed window (300s = 5 minutes at the idle cadence).
     await runInDurableObject(stub, async (instance) => {
       await instance.tick(T0);
     });
     await runInDurableObject(stub, async (instance) => {
-      await instance.tick(T0 + 60);
+      await instance.tick(T0 + 300);
     });
 
-    // 100 bytes * 1 minute.
-    expect(await meterValue("obj_store_byte_min")).toBe(100);
+    // 100 bytes * 5 minutes.
+    expect(await meterValue("obj_store_byte_min")).toBe(500);
   });
 
   it("takes and clears the snapshot on the report cadence", async () => {
     const stub = env.CRON.getByName(SCHEDULER_NAME);
     await runInDurableObject(stub, async (instance) => {
-      await instance.recordMeter(CTX, "egress_byte", 42);
+      await instance.recordMeters(CTX, [{ meter: "egress_byte", value: 42 }]);
       // The first tick reports immediately (no prior report timestamp).
       await instance.tick(T0);
     });
@@ -241,7 +289,7 @@ describe("meters", () => {
     const stub = env.CRON.getByName(SCHEDULER_NAME);
     await runInDurableObject(stub, async (instance) => {
       await instance.tick(T0); // first report
-      await instance.recordMeter(CTX, "egress_byte", 7);
+      await instance.recordMeters(CTX, [{ meter: "egress_byte", value: 7 }]);
       await instance.tick(T0 + 60); // 60s later: below the 300s cadence
     });
 

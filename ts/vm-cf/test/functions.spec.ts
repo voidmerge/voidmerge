@@ -110,6 +110,7 @@ function fn(
 
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
+  await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
   await clearBucket();
 });
 
@@ -211,15 +212,16 @@ describe("context function invocation", () => {
   });
 });
 
-/** Poll scheduler storage for an accumulated meter value. */
+/** Poll the scheduler's in-memory meter buffer for an accumulated value. */
 async function pollMeter(
   ctx: string,
   meter: string,
 ): Promise<number | undefined> {
   const stub = env.CRON.getByName(SCHEDULER_NAME);
   for (let i = 0; i < 50; i++) {
-    const value = await runInDurableObject(stub, (_instance, doState) =>
-      doState.storage.get<number>(`meter:${ctx}:${meter}`),
+    const value = await runInDurableObject(
+      stub,
+      (instance) => instance.getMeterSnapshot()[ctx]?.[meter],
     );
     if (typeof value === "number") {
       return value;

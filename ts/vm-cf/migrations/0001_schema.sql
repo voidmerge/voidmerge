@@ -23,5 +23,22 @@ CREATE TABLE obj (
 -- the global/backup scan; trailing key cols let per-ctx scans seek then walk.
 CREATE INDEX obj_created_idx ON obj (created, sys_prefix, ctx, app_path);
 
+-- per-ctx app-path prefix scan. `objList` filters on
+-- `(sys_prefix, ctx)` plus an `app_path` range, so this index lets a list seek
+-- its partition directly instead of scanning `obj` (via `obj_created_idx`).
+CREATE INDEX obj_ctx_app_idx ON obj (sys_prefix, ctx, app_path);
+
 -- only rows that can expire
 CREATE INDEX obj_expires_idx ON obj (expires) WHERE expires > 0;
+
+-- Singleton context documents (setup/config), kept out of the generic object
+-- store: they are one row per context and never need R2/blobs. `data` is the
+-- MessagePack-encoded CtxSetup / CtxConfig, byte-identical to what the admin
+-- routes accept. `created` mirrors the old `nowSecs()` stamp.
+CREATE TABLE ctx_doc (
+  ctx      TEXT NOT NULL,
+  kind     TEXT NOT NULL,          -- 'setup' | 'config'
+  created  REAL NOT NULL,
+  data     BLOB NOT NULL,
+  PRIMARY KEY (ctx, kind)
+) WITHOUT ROWID;

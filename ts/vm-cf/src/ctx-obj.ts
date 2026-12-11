@@ -83,6 +83,13 @@ export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
   // default (empty) code, which simply fails the check.
   const ctxConfig = config ?? new CtxConfig({ c: ctx });
 
+  // Fast-path the empty-code case: there is no `globalThis.vm` to approve the
+  // object, so skip spinning up a dynamic worker (isolate load, guest CPU, and
+  // a meter RPC) just to fail.
+  if (!ctxConfig.l) {
+    throw internalServerError("object check failed");
+  }
+
   await runObjCheck({
     env,
     ops,

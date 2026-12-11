@@ -187,7 +187,12 @@ describe("objList", () => {
     await objPut(store, meta("b", 20), empty);
     await objPut(store, meta("z", 5), empty);
 
-    const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 1000);
+    const list = await objList(
+      store,
+      { sysPrefix: "c", ctx: CTX, appPathPrefix: "" },
+      -Number.MAX_VALUE,
+      1000,
+    );
     expect(list).toEqual([meta("z", 5), meta("a", 10), meta("b", 20)]);
   });
 
@@ -203,7 +208,12 @@ describe("objList", () => {
     });
     await objPut(store, other, bytes("a"));
 
-    const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 1000);
+    const list = await objList(
+      store,
+      { sysPrefix: "c", ctx: CTX, appPathPrefix: "" },
+      -Number.MAX_VALUE,
+      1000,
+    );
     expect(list).toEqual([meta("a", 10)]);
   });
 
@@ -211,7 +221,14 @@ describe("objList", () => {
     await objPut(store, meta("a", 10), empty);
     await objPut(store, meta("b", 20), empty);
 
-    expect(await objList(store, "c/AAAA/", 10, 1000)).toEqual([meta("b", 20)]);
+    expect(
+      await objList(
+        store,
+        { sysPrefix: "c", ctx: CTX, appPathPrefix: "" },
+        10,
+        1000,
+      ),
+    ).toEqual([meta("b", 20)]);
   });
 
   it("returns every item sharing the limit-boundary created time", async () => {
@@ -220,7 +237,12 @@ describe("objList", () => {
     await objPut(store, meta("c", 5), empty);
     await objPut(store, meta("d", 10), empty);
 
-    const list = await objList(store, "c/AAAA/", -Number.MAX_VALUE, 2);
+    const list = await objList(
+      store,
+      { sysPrefix: "c", ctx: CTX, appPathPrefix: "" },
+      -Number.MAX_VALUE,
+      2,
+    );
     expect(list.slice().sort()).toEqual(
       [meta("a", 5), meta("b", 5), meta("c", 5)].sort(),
     );
@@ -229,7 +251,46 @@ describe("objList", () => {
 
   it("returns nothing for a non-positive limit", async () => {
     await objPut(store, meta("a", 10), empty);
-    expect(await objList(store, "c/AAAA/", -Number.MAX_VALUE, 0)).toEqual([]);
+    expect(
+      await objList(
+        store,
+        { sysPrefix: "c", ctx: CTX, appPathPrefix: "" },
+        -Number.MAX_VALUE,
+        0,
+      ),
+    ).toEqual([]);
+  });
+
+  it("filters by app_path prefix using the primary key", async () => {
+    await objPut(store, meta("bob", 10), empty);
+    await objPut(store, meta("banana", 11), empty);
+    await objPut(store, meta("carol", 12), empty);
+
+    const list = await objList(
+      store,
+      { sysPrefix: "c", ctx: CTX, appPathPrefix: "b" },
+      -Number.MAX_VALUE,
+      1000,
+    );
+    expect(list).toEqual([meta("bob", 10), meta("banana", 11)]);
+  });
+
+  it("does not scan the obj table for a per-ctx list", async () => {
+    const plan = await env.DB_CTX.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT created FROM obj
+       WHERE created > ? AND sys_prefix = ? AND ctx = ?
+         AND app_path >= ? AND app_path < ?
+       ORDER BY created ASC LIMIT 1 OFFSET ?`,
+    )
+      .bind(-Number.MAX_VALUE, "c", CTX, "", "\uffff", 0)
+      .all<{ detail: string }>();
+
+    const details = plan.results.map((r) => r.detail).join("\n");
+    // A full table scan shows as `SCAN obj`; an indexed lookup is `SEARCH obj
+    // USING ...`. The per-ctx list must take the latter.
+    expect(details).toMatch(/SEARCH obj USING/);
+    expect(details).not.toMatch(/SCAN obj/);
   });
 });
 
@@ -394,5 +455,32 @@ describe("objKey", () => {
     await objPut(store, m, data);
 
     expect(await r2Keys()).toHaveLength(1);
+  });
+
+  it("performs no R2 write for an identical repeated put", async () => {
+    const data = bytes("hello");
+    const m = meta("bob", 10, 0, data.length);
+    await objPut(store, m, data);
+
+    // Wrap the bucket to count writes on the repeat.
+    let puts = 0;
+    const counting = {
+      put: async (...args: unknown[]) => {
+        puts++;
+        return (store.bucket.put as (...a: unknown[]) => Promise<unknown>)(
+          ...args,
+        );
+      },
+      delete: (...args: unknown[]) =>
+        (store.bucket.delete as (...a: unknown[]) => Promise<unknown>)(...args),
+    } as unknown as R2Bucket;
+
+    await objPut({ db: store.db, bucket: counting }, m, data);
+    expect(puts).toBe(0);
+
+    // A genuinely new revision still writes.
+    const next = meta("bob", 20, 0, data.length);
+    await objPut({ db: store.db, bucket: counting }, next, data);
+    expect(puts).toBe(1);
   });
 });

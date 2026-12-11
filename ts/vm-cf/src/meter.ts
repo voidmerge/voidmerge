@@ -27,10 +27,21 @@ export type MeterName = "egress_byte" | "fn_mib_milli" | "obj_store_byte_min";
 export type MeterSnapshot = Record<string, Record<string, number>>;
 
 /**
- * The RPC shape used to increment a meter in the scheduler Durable Object.
+ * A single meter increment.
+ */
+export interface MeterEntry {
+  meter: MeterName;
+  value: number;
+}
+
+/**
+ * The RPC shape used to increment meters in the scheduler Durable Object.
+ *
+ * Entries are batched so one invocation (for example a function call that
+ * charges both `fn_mib_milli` and `egress_byte`) costs a single DO round trip.
  */
 interface MeterRpc {
-  recordMeter(ctx: string, meter: MeterName, value: number): Promise<void>;
+  recordMeters(ctx: string, entries: MeterEntry[]): Promise<void>;
 }
 
 /**
@@ -218,13 +229,15 @@ export function validateStripeConfig(raw: unknown): StripeUsageConfig {
  * there is nothing to record. A dropped update only under-reports, which is
  * acceptable.
  */
-export function recordMeter(
+export function recordMeters(
   env: Env,
   ctx: string,
-  meter: MeterName,
-  value: number,
+  entries: MeterEntry[],
 ): Promise<void> | undefined {
-  if (!Number.isFinite(value) || value <= 0) {
+  const filtered = entries.filter(
+    (entry) => Number.isFinite(entry.value) && entry.value > 0,
+  );
+  if (filtered.length === 0) {
     return undefined;
   }
 
@@ -232,7 +245,7 @@ export function recordMeter(
   try {
     const ns = env.CRON as unknown as DurableObjectNamespace;
     const stub = ns.getByName(SCHEDULER_NAME) as unknown as MeterRpc;
-    promise = stub.recordMeter(ctx, meter, value);
+    promise = stub.recordMeters(ctx, filtered);
   } catch (err) {
     console.error("meter: record dispatch failed", err);
     return undefined;
@@ -241,6 +254,21 @@ export function recordMeter(
   return promise.catch((err) => {
     console.error("meter: record failed", err);
   });
+}
+
+/**
+ * Increment a single meter in the scheduler Durable Object.
+ *
+ * Convenience wrapper over {@link recordMeters} for call sites that charge only
+ * one meter per invocation.
+ */
+export function recordMeter(
+  env: Env,
+  ctx: string,
+  meter: MeterName,
+  value: number,
+): Promise<void> | undefined {
+  return recordMeters(env, ctx, [{ meter, value }]);
 }
 
 /**

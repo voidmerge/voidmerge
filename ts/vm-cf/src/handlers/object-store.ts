@@ -86,8 +86,8 @@ function listQuery(c: Context<{ Bindings: Env }>): {
 /**
  * List object metadata for the request's context and app-path prefix.
  *
- * The store prefix mirrors `Server::obj_list`: `c/{ctx}/{prefix}`, so an empty
- * prefix yields the trailing-slash form `c/{ctx}/`.
+ * Mirrors `Server::obj_list`: objects are the `c/{ctx}` partition, filtered by
+ * `app_path` prefix; an empty prefix lists every app path for the context.
  */
 async function handleList(
   c: Context<{ Bindings: Env }>,
@@ -95,9 +95,13 @@ async function handleList(
 ): Promise<Response> {
   const { createdGt, limit } = listQuery(c);
   const ctx = c.req.param("ctx") ?? "";
-  const prefix = `c/${ctx}/${appPathPrefix}`;
 
-  const metaList = await objList(store(c), prefix, createdGt, limit);
+  const metaList = await objList(
+    store(c),
+    { sysPrefix: "c", ctx, appPathPrefix },
+    createdGt,
+    limit,
+  );
 
   // Meter egress: the sum of the returned meta path lengths, mirroring
   // `Server::obj_list` (`server.rs`).
