@@ -8,6 +8,19 @@
  *
  * `VM_CF_PERSIST` selects the state directory. The Vite config reads the same
  * variable so miniflare and the migration command agree on where state lives.
+ *
+ * NOTE: `@cloudflare/vite-plugin` is declared in this project's package.json
+ * but is hoisted to the repository root `node_modules`. Before starting `cf
+ * dev`, the `cf` CLI checks that the plugin can be resolved from the project's
+ * own `node_modules`, or from a detected workspace root. Its workspace-root
+ * detection compares a `path.relative()` result (which uses backslashes on
+ * Windows) against npm workspace glob paths (which use forward slashes), so on
+ * Windows it fails to detect the workspace and only searches
+ * `ts/vm-cf/node_modules`, where the hoisted plugin is not present. The root
+ * `package.json` therefore lists this package as `ts/vm-*` instead of
+ * `ts/vm-cf`: the glob makes `cf` build the package path with the OS path
+ * joiner, so the comparison succeeds on Windows too. Do not "simplify" that
+ * entry back to `ts/vm-cf` without re-testing on Windows.
  */
 
 import { spawn } from "node:child_process";
