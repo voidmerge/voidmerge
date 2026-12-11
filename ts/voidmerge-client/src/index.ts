@@ -297,6 +297,8 @@ export class MsgListener {
       const ws = new WebSocket(listenUrl);
       ws.binaryType = "arraybuffer";
 
+      const listener = new MsgListener(ws);
+
       const timer = setTimeout(() => {
         clearTimeout(timer);
         rej("timeout opening websocket");
@@ -304,7 +306,7 @@ export class MsgListener {
 
       ws.onopen = () => {
         clearTimeout(timer);
-        res(new MsgListener(ws));
+        res(listener);
       };
 
       ws.onclose = (evt: any) => {
@@ -326,6 +328,23 @@ export class MsgListener {
         }
 
         if (!evt.data) {
+          return;
+        }
+
+        // Text frames are control frames, not application messages. The
+        // server asks for a heartbeat with `"req-ping"`; we answer with
+        // `"ping"`, which the server's runtime auto-responds to with `"pong"`
+        // (dropped here). Any other text frame is ignored. Answering only on
+        // request keeps the client compatible with the Rust server, which
+        // closes the connection on any unsolicited data frame.
+        if (typeof evt.data === "string") {
+          if (evt.data === "req-ping") {
+            try {
+              ws.send("ping");
+            } catch {
+              // The close handler will clean up.
+            }
+          }
           return;
         }
 

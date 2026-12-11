@@ -227,10 +227,7 @@ export class RequestFn {
  * Union of request types.
  */
 export type Request =
-  | RequestCodeConfig
-  | RequestCron
-  | RequestObjCheck
-  | RequestFn;
+  RequestCodeConfig | RequestCron | RequestObjCheck | RequestFn;
 
 const EMPTY = new Uint8Array(0);
 
@@ -326,10 +323,7 @@ export class ResponseFnOk {
  * Union of response types.
  */
 export type Response =
-  | ResponseCodeConfigOk
-  | ResponseCronOk
-  | ResponseObjCheckOk
-  | ResponseFnOk;
+  ResponseCodeConfigOk | ResponseCronOk | ResponseObjCheckOk | ResponseFnOk;
 
 /**
  * Function signature for a VoidMerge handler.

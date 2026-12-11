@@ -5,6 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { jest } from "@jest/globals";
 import { VmNodeTestServer } from "./vm-node-test-server.js";
 import * as VM from "./index.js";
 
@@ -202,5 +203,101 @@ describe("voidmerge-client connection handling", () => {
     await VM.health(url);
     await new Promise((res) => setTimeout(res, 150));
     await VM.health(url);
+  });
+});
+
+describe("MsgListener control frames", () => {
+  class FakeWebSocket {
+    static instances: FakeWebSocket[] = [];
+
+    onopen: (() => void) | null = null;
+    onclose: ((evt: any) => void) | null = null;
+    onerror: ((evt: any) => void) | null = null;
+    onmessage: ((evt: any) => void) | null = null;
+    binaryType = "";
+    readonly sent: string[] = [];
+
+    constructor(public readonly url: URL | string) {
+      FakeWebSocket.instances.push(this);
+    }
+
+    send(data: string): void {
+      this.sent.push(data);
+    }
+
+    close(): void {
+      // no-op
+    }
+
+    open(): void {
+      this.onopen?.();
+    }
+
+    /** Simulate a frame arriving from the server. */
+    receive(data: unknown): void {
+      this.onmessage?.({ data });
+    }
+  }
+
+  const realWebSocket = globalThis.WebSocket;
+
+  /** Open a listener against a fresh fake WebSocket. */
+  async function connectListener(
+    handler: (input: { err?: Error; msg?: VM.Message }) => void = () => {},
+  ): Promise<VM.MsgListener> {
+    FakeWebSocket.instances = [];
+    const promise = VM.MsgListener.connect({
+      url: "http://127.0.0.1:1",
+      ctx: "test",
+      msgId: "id",
+      handler,
+    });
+    FakeWebSocket.instances[0].open();
+    return await promise;
+  }
+
+  beforeEach(() => {
+    (globalThis as any).WebSocket = FakeWebSocket;
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    (globalThis as any).WebSocket = realWebSocket;
+    jest.useRealTimers();
+  });
+
+  it("does not send anything on connect", async () => {
+    const listener = await connectListener();
+
+    jest.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances[0].sent).toEqual([]);
+
+    await listener.close();
+  });
+
+  it("answers a req-ping control frame with ping", async () => {
+    const listener = await connectListener();
+
+    const fake = FakeWebSocket.instances[0];
+    fake.receive("req-ping");
+    fake.receive("req-ping");
+    expect(fake.sent).toEqual(["ping", "ping"]);
+
+    await listener.close();
+  });
+
+  it("ignores other text frames without calling the handler", async () => {
+    const calls: unknown[] = [];
+    const listener = await connectListener((input) => {
+      calls.push(input);
+    });
+
+    const fake = FakeWebSocket.instances[0];
+    fake.receive("pong");
+    fake.receive("something-else");
+    expect(fake.sent).toEqual([]);
+    expect(calls).toEqual([]);
+
+    await listener.close();
   });
 });

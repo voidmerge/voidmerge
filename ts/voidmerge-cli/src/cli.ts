@@ -8,6 +8,7 @@ import {
   runObjGet,
   runObjList,
   runObjPut,
+  runTest,
 } from "./commands.js";
 
 const pkg = JSON.parse(
@@ -93,6 +94,45 @@ program
   )
   .action(async (opts) => {
     await runHealth({ url: opts.url });
+  });
+
+program
+  .command("test")
+  .description("Run a local test server (sysadmin: 'test', ctx: 'test')")
+  .addOption(
+    new Option("--target <target>", "Server implementation to run (def: cf)")
+      .choices(["cf", "rust"])
+      .default("cf"),
+  )
+  .addOption(
+    new Option(
+      "--http-addr <addr>",
+      "Http server address to bind (env: VM_HTTP_ADDR=) " +
+        "(def: random port for cf, 127.0.0.1:8080 for rust)",
+    ).env("VM_HTTP_ADDR"),
+  )
+  .addOption(
+    new Option(
+      "--code-file <path>",
+      "Javascript code for the context (env: VM_CODE=)",
+    )
+      .env("VM_CODE")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--code-env <path>",
+      "Path to a JSON file for ctx env metadata (env: VM_ENV=)",
+    ).env("VM_ENV"),
+  )
+  .addOption(
+    new Option(
+      "--watch-code",
+      "Reload the context when the code/code-env file changes (target cf only)",
+    ).default(false),
+  )
+  .action(async (opts) => {
+    await runTest(opts);
   });
 
 program

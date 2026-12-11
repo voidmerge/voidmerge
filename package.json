@@ -11,12 +11,13 @@
     "ts/voidmerge-cli",
     "ts/voidmerge-client",
     "ts/voidmerge-code",
-    "ts/voidmerge-types"
+    "ts/voidmerge-types",
+    "ts/vm-*"
   ],
   "devDependencies": {
     "@types/jest": "^30.0.0",
     "clean-css": "^5.3.3",
-    "esbuild": "^0.25.10",
+    "esbuild": "^0.28.0",
     "fast-xml-parser": "^5.3.0",
     "html-minifier": "^4.0.0",
     "jest": "^30.2.0",
@@ -41,6 +42,7 @@
     "doc-open": "npm run doc && xdg-open docs/index.html",
     "jest": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
     "lint": "prettier . --write && prettier . --check",
-    "test": "npm run lint && npm run build && npm run jest"
+    "test:vm-cf": "npm run typecheck -w @voidmerge/vm-cf && npm test -w @voidmerge/vm-cf",
+    "test": "npm run lint && npm run build && npm run jest && npm run test:vm-cf"
   }
 }

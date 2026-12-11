@@ -1,0 +1,30 @@
+{
+  "name": "@voidmerge/vm-cf",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "clean": "rimraf .cloudflare/state/v3/d1 .cloudflare/state/v3/r2",
+    "dev": "node scripts/dev.mjs",
+    "build:types": "tsc -p ../voidmerge-types/tsconfig.json",
+    "pretest": "npm run build:types",
+    "test": "vitest run",
+    "typecheck": "cf workers types && tsc -p tsconfig.json",
+    "cf-typegen": "cf workers types"
+  },
+  "dependencies": {
+    "@voidmerge/voidmerge-types": "^0.0.27",
+    "hono": "^4.9.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.2",
+    "@cloudflare/vitest-plugin": "^1.11.2",
+    "@types/node": "^26.6.11",
+    "cf": "^1.1.0",
+    "prettier": "^3.10.2",
+    "rimraf": "^6.1.4",
+    "typescript": "^5.5.2",
+    "vite": "^8.4.2",
+    "vitest": "~5.0.3"
+  }
+}

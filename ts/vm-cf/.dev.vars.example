@@ -1,0 +1,11 @@
+# Copy to `.dev.vars` for local development (`cf dev`, `vm test`).
+#
+# Comma-delimited sysadmin tokens, mirroring the Rust server's
+# `VM_SYS_ADMIN_TOKENS`. Requests to server-wide routes must present one of
+# these as `Authorization: Bearer <token>`.
+#
+# NOTE: when a `.dev.vars` file exists it takes precedence over process
+# environment variables, so `vm test` cannot inject its own token through the
+# environment. Keep `test` in the list to match the CLI test command, or simply
+# don't create `.dev.vars` and let the environment supply the value.
+VM_SYS_ADMIN_TOKENS=test
