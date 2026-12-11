@@ -505,6 +505,12 @@ impl Server {
             return Err(Error::invalid("refusing to restore sysadmin tokens"));
         }
 
+        // Keep parity with the CF `objPut` check: the archive's byte_length must
+        // match the payload, so a hand-edited archive cannot store a mismatch.
+        if meta.byte_length() != data.len() as u64 {
+            return Err(Error::invalid("byte_length mismatch"));
+        }
+
         tracing::trace!(
             request = "obj_backup_put",
             ?meta,

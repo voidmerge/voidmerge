@@ -20,7 +20,8 @@ The initial implementation covers the non-server commands:
 - `obj-put` — put an object into a context store (ctxadmin).
 - `obj-backup-stream` — stream a full server backup as tar to stdout (sysadmin).
 - `obj-restore-stream` — restore a full server backup from tar on stdin
-  (sysadmin).
+  (sysadmin). Restore is a merge, not a wipe: an existing object with a newer
+  `created_secs` is kept.
 - `version`, `help`.
 
 `serve` and `test` are intentionally not implemented (they require the Rust

@@ -274,4 +274,45 @@ describe("/_vm_/obj-backup-put", () => {
     );
     expect(res.status).toBe(400);
   });
+
+  it("rejects an x/ meta that is not the setup singleton", async () => {
+    const data = new CtxSetup({ c: "other" }).toMsgpack();
+    const meta = formatObjMeta({
+      sysPrefix: "x",
+      ctx: "other",
+      appPath: "other",
+      createdSecs: 1,
+      expiresSecs: 0,
+      byteLength: data.length,
+    });
+    const res = await req(
+      `/_vm_/obj-backup-put?meta=${encodeURIComponent(meta)}`,
+      { method: "PUT", headers: AUTH, body: data },
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it("keeps a newer incumbent ctx_doc on an older restore", async () => {
+    const newer = new CtxSetup({ c: "other", x: ["new"] });
+    await setCtxSetup(store, newer);
+
+    const older = new CtxSetup({ c: "other", x: ["old"] });
+    const data = older.toMsgpack();
+    const meta = formatObjMeta({
+      sysPrefix: "x",
+      ctx: "other",
+      appPath: "setup",
+      createdSecs: 1,
+      expiresSecs: 0,
+      byteLength: data.length,
+    });
+
+    const res = await req(
+      `/_vm_/obj-backup-put?meta=${encodeURIComponent(meta)}`,
+      { method: "PUT", headers: AUTH, body: data },
+    );
+    expect(res.status).toBe(200);
+
+    expect(await getCtxSetup(store, "other")).toEqual(newer);
+  });
 });

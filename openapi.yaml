@@ -401,7 +401,11 @@ paths:
       description: |
         Store one object's raw data by its meta path. Requires a sysadmin token.
         This is a byte-exact restore: it bypasses the context object check and
-        preserves `created`/`expires`. The `s/` sys-prefix is rejected.
+        preserves `created`/`expires`. The `s/` sys-prefix is rejected, and the
+        `byte_length` in `meta` must match the body.
+
+        The put follows the normal merge rules: an existing object with a newer
+        `created` is kept.
       parameters:
         - $ref: "#/components/parameters/Meta"
       security:

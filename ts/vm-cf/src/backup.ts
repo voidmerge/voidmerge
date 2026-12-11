@@ -159,7 +159,7 @@ export async function objBackupPut(
   meta: ObjMeta,
   data: Uint8Array,
 ): Promise<ObjMeta> {
-  const { sysPrefix, ctx, createdSecs } = parseObjMeta(meta);
+  const { sysPrefix, ctx, appPath, createdSecs } = parseObjMeta(meta);
 
   if (sysPrefix === SYS_SETUP) {
     throw badRequest("refusing to restore sysadmin tokens");
@@ -167,6 +167,11 @@ export async function objBackupPut(
 
   const kind = docKind(sysPrefix);
   if (kind !== null) {
+    // A `ctx_doc` restore is only valid for the singleton paths the backup
+    // synthesizes; reject anything else rather than silently remapping it.
+    if (appPath !== kind) {
+      throw badRequest(`invalid ${sysPrefix}/ document path: ${appPath}`);
+    }
     await setCtxDoc(store, kind, ctx, createdSecs, data);
     return synthCtxDocMeta(kind, ctx, createdSecs, data.length);
   }

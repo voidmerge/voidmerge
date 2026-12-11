@@ -169,6 +169,19 @@ async fn obj_backup_rejects_sys_prefix() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn obj_backup_rejects_byte_length_mismatch() {
+    let (a, admin) = new_server().await;
+
+    // meta declares 5 bytes, but the payload is 3.
+    let meta: voidmerge::obj::ObjMeta = "c/ctx-a/alice/1.0/0/5".into();
+    assert!(
+        a.obj_backup_put(admin, meta, bytes::Bytes::from_static(b"abc"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn obj_backup_requires_sysadmin() {
     let (a, _) = new_server().await;
 

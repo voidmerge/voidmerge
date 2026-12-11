@@ -68,12 +68,48 @@ function makeHeader(name: string, size: number, type: "0" | "L"): Buffer {
 }
 
 /**
+ * Build the tar chunks for a single `{ name, data }` entry.
+ *
+ * Emits a GNU long-name (`L`) entry first when the name exceeds the 100-byte
+ * ustar limit, so raw `ObjMeta` entry names survive regardless of length. Both
+ * the Rust `tar` crate and `nanotar`'s parser understand GNU long names.
+ */
+export function tarEntry(name: string, data: Uint8Array): Buffer[] {
+  const chunks: Buffer[] = [];
+  const nameBytes = Buffer.from(name, "utf8");
+
+  if (nameBytes.length > NAME_MAX) {
+    const longName = Buffer.concat([nameBytes, Buffer.from([0])]);
+    chunks.push(makeHeader("././@LongLink", longName.length, "L"));
+    chunks.push(longName);
+    chunks.push(Buffer.alloc(padToBlock(longName.length)));
+  }
+
+  const bytes = Buffer.from(data);
+  chunks.push(makeHeader(name, bytes.length, "0"));
+  chunks.push(bytes);
+  chunks.push(Buffer.alloc(padToBlock(bytes.length)));
+
+  return chunks;
+}
+
+/**
+ * The two zero blocks that terminate a tar archive.
+ */
+export function tarEnd(): Buffer {
+  return Buffer.alloc(BLOCK_SIZE * 2);
+}
+
+/**
  * Create a tar archive from `{ name, data }` entries.
  *
  * Unlike `nanotar`'s `createTar`, this emits a GNU long-name (`L`) entry
  * whenever a name exceeds the 100-byte ustar limit, so raw `ObjMeta` entry
  * names survive regardless of length. Both the Rust `tar` crate and
  * `nanotar`'s parser understand GNU long names, keeping backups portable.
+ *
+ * Callers that want to stream can use {@link tarEntry} + {@link tarEnd}
+ * directly instead of buffering the whole archive here.
  */
 export function createTarGnu(
   files: { name: string; data: Uint8Array }[],
@@ -81,23 +117,10 @@ export function createTarGnu(
   const chunks: Buffer[] = [];
 
   for (const file of files) {
-    const nameBytes = Buffer.from(file.name, "utf8");
-
-    if (nameBytes.length > NAME_MAX) {
-      const longName = Buffer.concat([nameBytes, Buffer.from([0])]);
-      chunks.push(makeHeader("././@LongLink", longName.length, "L"));
-      chunks.push(longName);
-      chunks.push(Buffer.alloc(padToBlock(longName.length)));
-    }
-
-    const data = Buffer.from(file.data);
-    chunks.push(makeHeader(file.name, data.length, "0"));
-    chunks.push(data);
-    chunks.push(Buffer.alloc(padToBlock(data.length)));
+    chunks.push(...tarEntry(file.name, file.data));
   }
 
-  // Two zero blocks terminate the archive.
-  chunks.push(Buffer.alloc(BLOCK_SIZE * 2));
+  chunks.push(tarEnd());
 
   return Buffer.concat(chunks);
 }

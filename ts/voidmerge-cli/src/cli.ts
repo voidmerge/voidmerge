@@ -415,6 +415,8 @@ program
   .command("obj-restore-stream")
   .description(
     "Restore a full server backup from tar on stdin (sysadmin)\n" +
+      "This is a merge, not a wipe: an existing object with a newer\n" +
+      "created_secs is kept.\n" +
       "WARNING: this will restore the raw data, but any new contexts\n" +
       "created will not be running. You will need to restart the server\n" +
       "to access new contexts.",

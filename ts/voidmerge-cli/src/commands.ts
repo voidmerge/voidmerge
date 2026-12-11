@@ -17,7 +17,7 @@ import {
 } from "@voidmerge/voidmerge-client";
 import { VmCfTestServer } from "@voidmerge/voidmerge-client/vm-cf-test-server";
 import { parseTar } from "nanotar";
-import { createTarGnu } from "./tar.js";
+import { tarEnd, tarEntry } from "./tar.js";
 
 /**
  * Split a comma-delimited option/environment value into a list, mirroring the
@@ -229,11 +229,25 @@ export async function runObjPut(opts: {
 }
 
 /**
+ * Write a chunk to stdout, waiting for the stream to drain under backpressure.
+ */
+async function writeStdout(chunk: Uint8Array): Promise<void> {
+  if (process.stdout.write(chunk)) {
+    return;
+  }
+  await new Promise<void>((res) => process.stdout.once("drain", res));
+}
+
+/**
  * Stream a full server backup as a tar archive to stdout (sysadmin).
  *
  * Pages the server's `obj-backup-list` (advancing `created-gt` to the largest
  * `created_secs` seen), fetches each blob, and writes one tar entry per object
- * named by its raw meta path. Pipe through `gzip` for compression.
+ * named by its raw meta path as it goes (so the archive is never fully
+ * buffered). Pipe through `gzip` for compression.
+ *
+ * This is a merge on restore, not a wipe: an existing object whose `created` is
+ * newer than the archived one is kept.
  */
 export async function runObjBackupStream(opts: {
   url: string;
@@ -241,7 +255,6 @@ export async function runObjBackupStream(opts: {
   createdGt?: string | number;
 }): Promise<void> {
   let createdGt = num(opts.createdGt, 0.0);
-  const files: { name: string; data: Uint8Array }[] = [];
 
   while (true) {
     const { metaList } = await objBackupList({
@@ -267,11 +280,14 @@ export async function runObjBackupStream(opts: {
         meta,
       });
       process.stderr.write(`#vm#meta#${outMeta}#\n`);
-      files.push({ name: outMeta, data });
+
+      for (const chunk of tarEntry(outMeta, data)) {
+        await writeStdout(chunk);
+      }
     }
   }
 
-  process.stdout.write(createTarGnu(files));
+  await writeStdout(tarEnd());
   process.stderr.write(`#vm#createdGt#${createdGt}#\n`);
 }
 

@@ -280,7 +280,11 @@ async fn main() -> Result<()> {
         )
         .from_env_lossy();
 
-    let fmt_layer = tracing_subscriber::fmt::layer().json();
+    // Logs go to stderr: several commands (e.g. `obj-get`, `obj-backup-stream`)
+    // use stdout for raw data.
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(std::io::stderr);
 
     let sub = tracing_subscriber::Registry::default()
         .with(filter_layer)

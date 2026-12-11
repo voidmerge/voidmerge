@@ -111,7 +111,9 @@ export async function getCtxDoc(
  * Upsert a singleton context document with an explicit `created` stamp.
  *
  * Used by the streaming restore path, which must preserve the backed-up
- * timestamp rather than stamping the current time.
+ * timestamp rather than stamping the current time. Mirrors `MemIndex::put`:
+ * the incumbent is kept unless the incoming `created` is strictly greater, so a
+ * restore is a merge rather than an unconditional overwrite.
  */
 export async function setCtxDoc(
   store: ObjStore,
@@ -126,7 +128,8 @@ export async function setCtxDoc(
        VALUES (?, ?, ?, ?)
        ON CONFLICT (ctx, kind) DO UPDATE SET
          created = excluded.created,
-         data = excluded.data`,
+         data = excluded.data
+       WHERE ctx_doc.created < excluded.created`,
     )
     .bind(ctx, kind, created, data)
     .run();

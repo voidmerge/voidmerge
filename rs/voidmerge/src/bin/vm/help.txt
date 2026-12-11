@@ -94,6 +94,8 @@ obj-backup-stream         : Stream a full server backup as tar to stdout (sysadm
                             (env: VM_CREATED_GT=) (def: 0.0)
 
 obj-restore-stream        : Restore a full server backup from tar on stdin (sysadmin)
+                            This is a merge, not a wipe: an existing object
+                            with a newer created_secs is kept.
                             WARNING: this will restore the raw data,
                             but any new contexts created will not be running.
                             You will need to restart the server to access
