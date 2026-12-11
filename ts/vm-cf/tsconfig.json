@@ -41,6 +41,6 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "exclude": ["test", "src/poc.ts"],
+  "exclude": ["test"],
   "include": ["cloudflare.config.ts", ".cloudflare/types", "src/**/*.ts"]
 }

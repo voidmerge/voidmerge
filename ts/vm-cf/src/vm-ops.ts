@@ -77,20 +77,30 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
    * `byte_length` taken from the payload), runs the check, and only then
    * stores. This is the single chokepoint the guest obj-put path shares with
    * the admin obj-put route (see {@link putCtxObject}).
+   *
+   * On failure it returns `{ error }` rather than throwing: a throw would cross
+   * the sandbox RPC boundary and workerd would log it as an "uncaught
+   * exception" for every denial. The wrapper (`fn-runner.ts`) converts the
+   * structured error back into a thrown `Error` inside the sandbox, so guest
+   * code still sees a rejection.
    */
   async objPut(input: {
     meta: string;
     data: Uint8Array;
-  }): Promise<{ meta: string }> {
-    const meta = await putCtxObject({
-      env: this.env,
-      ctx: this.#ctx(),
-      rawMeta: input.meta,
-      data: input.data,
-      preserveCreated: false,
-      ops: this.#ops(),
-    });
-    return { meta };
+  }): Promise<{ meta: string } | { error: string }> {
+    try {
+      const meta = await putCtxObject({
+        env: this.env,
+        ctx: this.#ctx(),
+        rawMeta: input.meta,
+        data: input.data,
+        preserveCreated: false,
+        ops: this.#ops(),
+      });
+      return { meta };
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   /**

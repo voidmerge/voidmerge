@@ -70,7 +70,13 @@ export class Code extends WorkerEntrypoint {
         objGet: (input) => ops.objGet(input),
         objRm: (input) => ops.objRm(input),
         objList: (input) => ops.objList(input),
-        objPut: (input) => ops.objPut(input),
+        objPut: async (input) => {
+          const r = await ops.objPut(input);
+          if (r && typeof r === 'object' && 'error' in r) {
+            throw new Error(String(r.error));
+          }
+          return r;
+        },
         msgNew: () => ops.msgNew(),
         msgList: () => ops.msgList(),
         msgSend: (input) => ops.msgSend(input),
@@ -194,6 +200,16 @@ interface CodeEntrypoint {
  * The loader caches isolates by this name, so any change to the context's code
  * (or the wrapper itself) must produce a distinct key, or stale code would be
  * served forever.
+ *
+ * Note the ctx-scoped {@link VmOps} stub (`ops`) is deliberately *not* part of
+ * the key: it is derived solely from `ctx`, which is already keyed, so a cache
+ * hit can only ever reuse a stub whose props are identical. A fresh stub is
+ * minted by the caller on every request, but on a hit the callback below (and
+ * hence its `env.VM_OPS`) is never re-run, so the isolate keeps the stub from
+ * the request that first loaded it. The stub is stateless (its props fix only
+ * `ctx`) and each RPC call gets its own entrypoint invocation context, so this
+ * is safe; see the "reuses the cached worker's VmOps stub across requests" test
+ * in `functions.spec.ts`.
  */
 async function cacheKey(
   ctx: string,
@@ -331,6 +347,10 @@ function toResponse(raw: unknown): Response {
  * (function memory * duration, mirroring `JsExecMeter` in `js.rs`: the heap is
  * charged for at least 100ms). Metering is left to the caller so `runFn` can
  * batch it with egress into one DO round trip.
+ *
+ * The invocation is bounded by a host-side wall-clock deadline of
+ * `timeoutSecs`; a guest that never settles rejects with a 500 rather than
+ * hanging the request (or, on the cron path, the scheduler tick).
  */
 async function invoke(
   input: SandboxInput,
@@ -346,7 +366,35 @@ async function invoke(
   const entry = worker.getEntrypoint("Code") as unknown as CodeEntrypoint;
 
   const start = performance.now();
-  const raw = await entry.invoke(req);
+
+  const invokePromise = entry.invoke(req);
+  // If the wall-clock timeout below wins the race, `invokePromise` may still
+  // reject later with no remaining handler; swallow that so it does not surface
+  // as an unhandled rejection.
+  invokePromise.catch(() => {});
+
+  // `limits.cpuMs` only bounds *CPU* time, so a guest that parks on an
+  // unresolved promise (e.g. `await new Promise(() => {})`) would otherwise
+  // hang until the client disconnects. Mirror the Rust server, which wraps
+  // every `vm` call in `tokio::time::timeout` (`rs/voidmerge/src/js.rs`), with a
+  // host-side wall-clock deadline. The sandbox isolate itself is not aborted
+  // (it keeps running under `cpuMs`), but this bounds the caller.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(internalServerError("timeout")),
+      timeoutSecs * 1000,
+    );
+  });
+
+  let raw: unknown;
+  try {
+    raw = await Promise.race([invokePromise, deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 
   const elapsed = performance.now() - start;
   const ms = elapsed < 100 ? 100 : elapsed;

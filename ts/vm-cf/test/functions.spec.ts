@@ -51,6 +51,13 @@ globalThis.vm = async (req) => {
     return { type: 'fnResOk', body: data };
   }
 
+  if (req.path === 'get-only') {
+    // Fetch without echoing: the empty response body records no fn egress, so
+    // any egress_byte meter must come from the VM.objGet capability itself.
+    await VM.objGet({ meta: 'c/' + VM.ctx() + '/' + body + '/0/0/0' });
+    return { type: 'fnResOk' };
+  }
+
   if (req.path === 'list') {
     const { metaList } = await VM.objList({
       appPathPrefix: body,
@@ -193,6 +200,35 @@ describe("context function invocation", () => {
 
     const list = await fn("list", { method: "PUT", body: "" }, CTX);
     expect(JSON.parse(await list.text())).toEqual([]);
+  });
+
+  it("reuses the cached worker's VmOps stub across requests", async () => {
+    const ctx = "reuse-ctx";
+    await setupCtx(ctx);
+
+    // Request 1 loads the cached worker, minting the `env.VM_OPS` stub.
+    const put = await fn(
+      "put",
+      {
+        method: "PUT",
+        body: JSON.stringify({ appPath: "shared", value: "payload" }),
+      },
+      ctx,
+    );
+    expect(put.status).toBe(200);
+
+    // Request 2 is a cache hit, so the isolate still holds request 1's stub.
+    // `get-only` returns an empty body, so it records no fn egress; the only
+    // `egress_byte` can come from the reused stub's `VM.objGet`, which records
+    // via `this.ctx.waitUntil`. A recorded meter therefore proves the reused
+    // stub is live, not just that the call did not throw.
+    const get = await fn("get-only", { method: "PUT", body: "shared" }, ctx);
+    expect(get.status).toBe(200);
+    expect(await get.text()).toBe("");
+
+    const egress = await pollMeter(ctx, "egress_byte");
+    // The objGet charge is at least the payload length (meta path + data).
+    expect(egress).toBeGreaterThanOrEqual("payload".length);
   });
 
   it("records a meter for an invocation", async () => {
