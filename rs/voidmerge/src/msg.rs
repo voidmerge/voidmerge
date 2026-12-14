@@ -51,6 +51,9 @@ pub trait Msg: 'static + Send + Sync {
     /// List the active message channels within a context.
     fn list(&self, ctx: Arc<str>) -> BoxFut<'_, Result<Vec<Arc<str>>>>;
 
+    /// Remove all message channels within a context.
+    fn rm_ctx(&self, ctx: Arc<str>) -> BoxFut<'_, Result<()>>;
+
     /// Send a message over the channel.
     fn send(
         &self,
@@ -118,6 +121,13 @@ impl Msg for MsgMem {
 
     fn list(&self, ctx: Arc<str>) -> BoxFut<'_, Result<Vec<Arc<str>>>> {
         Box::pin(async move { Ok(self.map.lock().unwrap().msg_list(&ctx)) })
+    }
+
+    fn rm_ctx(&self, ctx: Arc<str>) -> BoxFut<'_, Result<()>> {
+        Box::pin(async move {
+            self.map.lock().unwrap().map.remove(&ctx);
+            Ok(())
+        })
     }
 
     fn send(

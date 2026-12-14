@@ -210,6 +210,20 @@ impl ObjWrap {
         self.inner.rm(meta.0).await
     }
 
+    /// Delete every object whose path starts with `path_prefix`.
+    pub async fn rm_prefix(&self, path_prefix: &str) -> Result<()> {
+        loop {
+            let list = self.list(path_prefix, f64::MIN, u32::MAX).await?;
+            if list.is_empty() {
+                break;
+            }
+            for meta in list {
+                self.rm(meta).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// List objects in the store.
     pub async fn list(
         &self,
@@ -391,5 +405,52 @@ mod test {
         let got = o.get(found).await.unwrap().1;
 
         assert_eq!(b"hello", got.as_ref());
+    }
+
+    #[tokio::test]
+    async fn obj_wrap_rm_prefix() {
+        let o = obj_file::ObjFile::create(None).await.unwrap();
+
+        let ctx: Arc<str> = "AAAA".into();
+        let other: Arc<str> = "BBBB".into();
+
+        for app_path in ["bob", "foo/bar", "baz"] {
+            o.put(
+                ObjMeta::new_context(&ctx, app_path, safe_now(), 0.0, 5.0),
+                Bytes::from_static(b"hello"),
+            )
+            .await
+            .unwrap();
+        }
+
+        o.put(
+            ObjMeta::new_context(&other, "keep", safe_now(), 0.0, 5.0),
+            Bytes::from_static(b"hello"),
+        )
+        .await
+        .unwrap();
+
+        o.rm_prefix(&format!("{}/{ctx}/", ObjMeta::SYS_CTX))
+            .await
+            .unwrap();
+
+        assert!(
+            o.list(&format!("{}/{ctx}/", ObjMeta::SYS_CTX), f64::MIN, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            1,
+            o.list(
+                &format!("{}/{other}/", ObjMeta::SYS_CTX),
+                f64::MIN,
+                u32::MAX
+            )
+            .await
+            .unwrap()
+            .len()
+        );
     }
 }

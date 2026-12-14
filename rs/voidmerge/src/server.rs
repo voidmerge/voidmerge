@@ -171,6 +171,34 @@ impl Server {
         Ok(())
     }
 
+    async fn ctx_delete(&self, ctx: Arc<str>) -> Result<()> {
+        // Only the ctx id matters; all other setup fields are ignored.
+        safe_str(&ctx)?;
+
+        tracing::trace!(request = "ctx_delete", ?ctx);
+
+        // Drop the running context first so its cron task is aborted.
+        self.ctx_map.lock().unwrap().remove(&ctx);
+        self.ctx_setup.lock().unwrap().remove(&ctx);
+
+        // Remove persisted setup, config, and all context data objects.
+        let obj = self.runtime.runtime().obj()?;
+        for pfx in [
+            crate::obj::ObjMeta::SYS_CTX_SETUP,
+            crate::obj::ObjMeta::SYS_CTX_CONFIG,
+            crate::obj::ObjMeta::SYS_CTX,
+        ] {
+            obj.rm_prefix(&format!("{pfx}/{ctx}/")).await?;
+        }
+
+        // Remove any in-memory message channels for the context.
+        if let Ok(msg) = self.runtime.runtime().msg() {
+            msg.rm_ctx(ctx.clone()).await?;
+        }
+
+        Ok(())
+    }
+
     fn get_sys_setup(&self) -> SysSetup {
         self.sys_setup.lock().unwrap().clone()
     }
@@ -243,6 +271,10 @@ impl Server {
         setup: CtxSetup,
     ) -> Result<()> {
         self.check_sysadmin(&token)?;
+
+        if setup.delete {
+            return self.ctx_delete(setup.ctx).await;
+        }
 
         setup.check()?;
 
