@@ -1,10 +1,10 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject, SELF } from "cloudflare:test";
-import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
+import { CtxConfig, CtxSetup, formatObjMeta } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
 import { getCtxConfig, getCtxSetup } from "../src/ctx-store.js";
 import type { StripeUsageConfig } from "../src/meter.js";
-import type { ObjStore } from "../src/obj-store.js";
+import { objList, objPut, type ObjStore } from "../src/obj-store.js";
 import { SCHEDULER_NAME } from "../src/scheduler.js";
 
 const AUTH = { Authorization: "Bearer test" };
@@ -129,11 +129,86 @@ describe("PUT /ctx-setup", () => {
     expect(await getCtxSetup(store, CTX)).toEqual(updated);
   });
 
-  it("returns Not Implemented for the delete flag and stores nothing", async () => {
+  it("deletes the context, its documents, objects, and payloads", async () => {
+    await putSetup(new CtxSetup({ c: CTX, x: ["ctx-admin"] }));
+    await putConfig(CTX, new CtxConfig({ c: CTX, l: "code" }));
+
+    const meta = formatObjMeta({
+      sysPrefix: "c",
+      ctx: CTX,
+      appPath: "alice",
+      createdSecs: 1,
+      expiresSecs: 0,
+      byteLength: 5,
+    });
+    await objPut(store, meta, new TextEncoder().encode("hello"));
+
     const res = await putSetup(new CtxSetup({ c: CTX, d: true }));
-    expect(res.status).toBe(501);
-    expect(await res.text()).toBe("Not Implemented");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("Ok");
+
     expect(await getCtxSetup(store, CTX)).toBeNull();
+    expect(await getCtxConfig(store, CTX)).toBeNull();
+    expect(
+      await objList(
+        store,
+        { sysPrefix: "c", ctx: CTX, appPathPrefix: "" },
+        0,
+        100,
+      ),
+    ).toEqual([]);
+
+    // The context's payload blob is gone from R2.
+    const listed = await env.R2_OBJ.list();
+    expect(listed.objects).toHaveLength(0);
+  });
+
+  it("deleting an unknown context is idempotent", async () => {
+    const first = await putSetup(new CtxSetup({ c: CTX, d: true }));
+    expect(first.status).toBe(200);
+    const second = await putSetup(new CtxSetup({ c: CTX, d: true }));
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe("Ok");
+  });
+
+  it("delete requires a sysadmin token", async () => {
+    await putSetup(new CtxSetup({ c: CTX }));
+    const res = await putSetup(new CtxSetup({ c: CTX, d: true }), {
+      Authorization: "Bearer wrong-token",
+    });
+    expect(res.status).toBe(401);
+    // The context is untouched.
+    expect(await getCtxSetup(store, CTX)).not.toBeNull();
+  });
+
+  it("delete rejects an unsafe context name", async () => {
+    const res = await putSetup(new CtxSetup({ c: "bad!ctx", d: true }));
+    expect(res.status).toBe(400);
+  });
+
+  it("delete forgets the context in the scheduler", async () => {
+    await putSetup(new CtxSetup({ c: CTX }));
+
+    // Populate a resolved interval so there is scheduler state to clear.
+    const stub = env.CRON.getByName(SCHEDULER_NAME);
+    await runInDurableObject(stub, async (_instance, doState) => {
+      await doState.storage.put(`iv:${CTX}`, { iv: 60, last: 0 });
+      await doState.storage.put(`dirty:${CTX}`, true);
+      await doState.storage.put(`resolve-fail:${CTX}`, 1);
+    });
+
+    expect((await putSetup(new CtxSetup({ c: CTX, d: true }))).status).toBe(
+      200,
+    );
+
+    const left = await runInDurableObject(stub, async (_instance, doState) => {
+      return {
+        iv: await doState.storage.get(`iv:${CTX}`),
+        dirty: await doState.storage.get(`dirty:${CTX}`),
+        fail: await doState.storage.get(`resolve-fail:${CTX}`),
+      };
+    });
+    expect(left).toEqual({ iv: undefined, dirty: undefined, fail: undefined });
   });
 });
 

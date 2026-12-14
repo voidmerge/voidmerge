@@ -6,12 +6,13 @@ import {
 import type { Context } from "hono";
 import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
 import { objBackupGet, objBackupList, objBackupPut } from "../backup.js";
-import { setCtxConfig, setCtxSetup } from "../ctx-store.js";
+import { rmCtxDocs, setCtxConfig, setCtxSetup } from "../ctx-store.js";
 import { badRequest, notFound, notImplemented } from "../errors.js";
 import { validateStripeConfig, type StripeUsageConfig } from "../meter.js";
-import { safeStr, type ObjStore } from "../obj-store.js";
+import { objRmCtx, safeStr, type ObjStore } from "../obj-store.js";
 import { SCHEDULER_NAME } from "../scheduler.js";
 import type { App } from "../types.js";
+import type { Msg } from "./messaging.js";
 import { listQuery, toBody } from "./object-store.js";
 
 /**
@@ -48,15 +49,45 @@ function store(c: Context<{ Bindings: Env }>): ObjStore {
  */
 function scheduler(c: Context<{ Bindings: Env }>): {
   invalidate(ctx: string): Promise<void>;
+  forget(ctx: string): Promise<void>;
   getStripeConfig(): Promise<StripeUsageConfig | null>;
   setStripeConfig(config: StripeUsageConfig): Promise<void>;
 } {
   const ns = c.env.CRON as unknown as DurableObjectNamespace;
   return ns.getByName(SCHEDULER_NAME) as unknown as {
     invalidate(ctx: string): Promise<void>;
+    forget(ctx: string): Promise<void>;
     getStripeConfig(): Promise<StripeUsageConfig | null>;
     setStripeConfig(config: StripeUsageConfig): Promise<void>;
   };
+}
+
+/**
+ * The typed per-context message Durable Object stub.
+ *
+ * The `MSG` binding is the untyped `DurableObjectNamespace`, so the `Msg` RPC
+ * shape is applied via a cast (mirrors {@link VmOps} in `vm-ops.ts`).
+ */
+function msgDo(c: Context<{ Bindings: Env }>): DurableObjectNamespace<Msg> {
+  return c.env.MSG as unknown as DurableObjectNamespace<Msg>;
+}
+
+/**
+ * Delete a context: its documents, objects/payloads, cron state, and message
+ * channels.
+ *
+ * Idempotent: a missing context is not an error. Documents are removed first so
+ * the context immediately reads as gone to `requireCtxAdmin`; the scheduler is
+ * told to forget it, then its in-memory message channels are closed.
+ */
+async function deleteCtx(
+  c: Context<{ Bindings: Env }>,
+  ctx: string,
+): Promise<void> {
+  await rmCtxDocs(store(c), ctx);
+  await objRmCtx(store(c), ctx);
+  await scheduler(c).forget(ctx);
+  await msgDo(c).getByName(ctx).rmCtx();
 }
 
 /**
@@ -130,13 +161,15 @@ export function registerAdmin(app: App): void {
   app.put("/ctx-setup", async (c) => {
     requireSysAdmin(c);
     const setup = decodeCtxSetup(await readBody(c));
-    checkCtxSetup(setup);
 
-    // The `d` flag is documented as "delete the context", but that behavior is
-    // not implemented (matching the Rust server, which ignores it).
+    // The `d` flag deletes the context; all other fields are ignored.
     if (setup.d) {
-      return notImplemented(c);
+      safeStr(setup.c);
+      await deleteCtx(c, setup.c);
+      return c.text("Ok");
     }
+
+    checkCtxSetup(setup);
 
     await setCtxSetup(store(c), setup);
 

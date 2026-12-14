@@ -183,6 +183,24 @@ export class Msg extends DurableObject<Env> {
   }
 
   /**
+   * Close every channel in the context.
+   *
+   * Called when the context is deleted. Mirrors the Rust `Msg::rm_ctx`, which
+   * drops all of a context's channels.
+   */
+  async rmCtx(): Promise<void> {
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(1001, "context deleted");
+      } catch {
+        // Already closed.
+      }
+    }
+    this.#channels.clear();
+    await this.ctx.storage.delete("lastSocketAt");
+  }
+
+  /**
    * Send an application message to a channel.
    *
    * Returns `false` (rather than throwing, which crosses the RPC boundary noisily)

@@ -162,6 +162,16 @@ export async function setCtxConfig(
 }
 
 /**
+ * Delete a context's setup and config documents.
+ *
+ * Idempotent: deleting a context with no documents is a no-op. Mirrors the
+ * `x/`/`d/` removals in the Rust `Server::ctx_delete`.
+ */
+export async function rmCtxDocs(store: ObjStore, ctx: string): Promise<void> {
+  await store.db.prepare("DELETE FROM ctx_doc WHERE ctx = ?").bind(ctx).run();
+}
+
+/**
  * Read the context setup document for `ctx`, or `null` when none exists.
  */
 export async function getCtxSetup(

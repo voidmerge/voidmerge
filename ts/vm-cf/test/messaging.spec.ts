@@ -5,7 +5,7 @@ import {
   evictDurableObject,
   runInDurableObject,
 } from "cloudflare:test";
-import { Message, MessageApp } from "@voidmerge/voidmerge-types";
+import { Message, MessageApp, CtxSetup } from "@voidmerge/voidmerge-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Msg } from "../src/handlers/messaging.js";
 
@@ -202,6 +202,31 @@ describe("message channels", () => {
     expect(decoded.msg).toEqual(new Uint8Array([9, 8, 7]));
 
     listener.ws.close();
+  });
+
+  it("closes channels when the context is deleted via /ctx-setup", async () => {
+    const ctx = uniqueCtx();
+    const stub = msgStub(ctx);
+
+    const { msgId } = await stub.msgNew();
+    const { ws } = await openListener(ctx, msgId);
+    expect(await stub.msgList()).toEqual({ msgIdList: [msgId] });
+
+    const closed = new Promise<void>((resolve) => {
+      ws.addEventListener("close", () => resolve());
+    });
+
+    const res = await req("/ctx-setup", {
+      method: "PUT",
+      headers: { Authorization: "Bearer test" },
+      body: new CtxSetup({ c: ctx, d: true }).toMsgpack(),
+    });
+    expect(res.status).toBe(200);
+
+    await closed;
+    await vi.waitFor(async () => {
+      expect(await stub.msgList()).toEqual({ msgIdList: [] });
+    });
   });
 });
 
