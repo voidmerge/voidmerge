@@ -30,6 +30,13 @@ export default defineConfig(({ mode }) => {
   // name so the Worker can reach its own objects.
   const name = mode ? `vm-cf-${mode}` : "vm-cf";
 
+  // Resource names are environment-scoped too, so several environments can
+  // share one Cloudflare account (D1 names are unique per account and R2
+  // bucket names are unique across the account). They must match the names
+  // created in the deploy workflow's setup step.
+  const d1Name = mode ? `db-ctx-${mode}` : "db-ctx";
+  const r2Name = mode ? `vm-obj-${mode}` : "vm-obj";
+
   return {
     worker: {
       name,
@@ -53,7 +60,7 @@ export default defineConfig(({ mode }) => {
       },
       env: {
         DB_CTX: bindings.d1({
-          name: "db-ctx",
+          name: d1Name,
           id: dbCtxId,
         }),
         // Comma-delimited sysadmin tokens, mirroring the Rust server's
@@ -67,7 +74,7 @@ export default defineConfig(({ mode }) => {
           worker: name,
           exportName: "Scheduler",
         }),
-        R2_OBJ: bindings.r2({ name: "vm-obj" }),
+        R2_OBJ: bindings.r2({ name: r2Name }),
       },
     },
   };

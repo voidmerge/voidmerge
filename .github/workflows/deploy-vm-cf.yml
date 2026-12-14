@@ -9,9 +9,10 @@
 # supplies the account id, routes, and credentials, and also names the job in
 # the Actions run history (e.g. "Deploy vm-cf (production)").
 #
-# Each environment deploys its own Worker named `vm-cf-<environment>` (the name
-# is derived from the `--mode` passed to `cf deploy`), so environments do not
-# clobber one another.
+# Each environment deploys its own Worker named `vm-cf-<environment>`, with the
+# D1 database (`db-ctx-<environment>`) and R2 bucket (`vm-obj-<environment>`)
+# bound to it. The names are derived from the `--mode` passed to `cf deploy`, so
+# environments do not clobber one another and can share a Cloudflare account.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 # ONE-TIME SETUP
@@ -23,12 +24,16 @@
 #      - Workers Scripts: Edit        (deploy the Worker and Durable Objects)
 #      - Workers Routes: Edit         (apply fetch routes)
 #      - Workers KV / D1: Edit        (bindings + migrations)
-#      - Workers R2 Storage: Edit     (the `vm-obj` bucket binding)
+#      - Workers R2 Storage: Edit     (the `vm-obj-<env>` bucket binding)
 #      - Account Settings: Read       (resolve the account)
 #
 # 2. Provision per-environment Cloudflare resources (once per environment)
-#      cf d1 create db-ctx          # note the returned database id
-#      cf r2 buckets create vm-obj
+#    Resource names are suffixed with the environment so several environments
+#    can share one Cloudflare account (D1 names are unique per account and R2
+#    bucket names are unique across the account). The Worker derives these same
+#    names from `--mode`; see `cloudflare.config.ts`.
+#      cf d1 create --name db-ctx-<env>          # note the returned database id
+#      cf r2 buckets create --name vm-obj-<env>
 #    The Worker and its Durable Object namespaces are created on first deploy.
 #
 # 3. Create a GitHub Environment for each target
@@ -42,13 +47,16 @@
 #      CLOUDFLARE_ACCOUNT_ID  (Variable)  the target Cloudflare account id
 #      VM_CF_ROUTES           (Variable)  comma-separated fetch route patterns,
 #                                         e.g. "vm.example.com/*,api.example.com/*"
-#      VM_CF_DB_CTX_ID        (Variable)  that environment's `db-ctx` D1 id
-#                                         (from step 2; required so migrations
-#                                         can be applied)
+#      VM_CF_DB_CTX_ID        (Variable)  the id of this environment's
+#                                         `db-ctx-<env>` D1 database (from step
+#                                         2; required so migrations can run)
 #    Under "Environment secrets":
 #      CLOUDFLARE_API_TOKEN   (Secret)    the token from step 1
 #      VM_SYS_ADMIN_TOKENS    (Secret)    comma-delimited sysadmin tokens, bound
 #                                         to the Worker's VM_SYS_ADMIN_TOKENS
+#
+#    A missing variable/secret fails the preflight step below with a clear
+#    message rather than partway through a deploy.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 # USAGE
@@ -56,12 +64,13 @@
 # Actions -> "Deploy vm-cf" -> Run workflow -> choose the environment -> Run.
 #
 # The run:
-#   1. installs dependencies and builds the local `@voidmerge/voidmerge-types`
+#   1. checks that the required variables/secrets are set (preflight);
+#   2. installs dependencies and builds the local `@voidmerge/voidmerge-types`
 #      workspace (its `dist/` is gitignored and required by `vm-cf`);
-#   2. applies any unapplied D1 migrations to `VM_CF_DB_CTX_ID`;
-#   3. deploys the Worker (`cf deploy --mode <env>`) with `VM_SYS_ADMIN_TOKENS`
+#   3. applies any unapplied D1 migrations to `VM_CF_DB_CTX_ID`;
+#   4. deploys the Worker (`cf deploy --mode <env>`) with `VM_SYS_ADMIN_TOKENS`
 #      injected from the environment secret via `--secrets-file`;
-#   4. applies the fetch routes and cron triggers from `cloudflare.config.ts`.
+#   5. applies the fetch routes and cron triggers from `cloudflare.config.ts`.
 #
 # To add an environment, add it to the `options` list under `workflow_dispatch`
 # and create the matching GitHub Environment with the variables/secret above.
@@ -82,7 +91,7 @@ on:
 
 # Serialize deploys per environment; never cancel an in-flight deploy.
 concurrency:
-  group: deploy-vm-cf-${{ inputs.environment }}
+  group: ${{ github.workflow }}-${{ inputs.environment }}
   cancel-in-progress: false
 
 permissions:
@@ -92,6 +101,7 @@ jobs:
   deploy:
     name: Deploy vm-cf (${{ inputs.environment }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: ${{ inputs.environment }}
     env:
       CF_SEND_TELEMETRY: "false"
@@ -99,6 +109,23 @@ jobs:
       VM_CF_ROUTES: ${{ vars.VM_CF_ROUTES }}
       VM_CF_DB_CTX_ID: ${{ vars.VM_CF_DB_CTX_ID }}
     steps:
+      - name: Preflight
+        # Fail fast with a clear message. An unknown `environment` input makes
+        # GitHub auto-create an empty environment, so these checks catch a
+        # missing/typo'd variable before any Cloudflare call.
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VM_SYS_ADMIN_TOKENS: ${{ secrets.VM_SYS_ADMIN_TOKENS }}
+        run: |
+          missing=0
+          for name in CLOUDFLARE_ACCOUNT_ID VM_CF_ROUTES VM_CF_DB_CTX_ID CLOUDFLARE_API_TOKEN VM_SYS_ADMIN_TOKENS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Required variable/secret '$name' is not set for environment '${{ inputs.environment }}'."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -117,9 +144,13 @@ jobs:
 
       - name: Write deploy secrets file
         # `cf deploy --secrets-file` expands `$VAR`/`${VAR}` from the process
-        # environment, so the secret value is read here (not written to disk).
-        # The key must match the Worker binding name in `cloudflare.config.ts`.
+        # environment, so the file holds only the `$VM_SYS_ADMIN_TOKENS`
+        # reference; the value comes from the `VM_SYS_ADMIN_TOKENS` env var set
+        # on the deploy step below. Both the env var and this key must stay in
+        # place for the binding to be populated. The key must match the Worker
+        # binding name in `cloudflare.config.ts`.
         run: |
+          umask 077
           cat > "$RUNNER_TEMP/vm-cf-secrets.env" <<'EOF'
           VM_SYS_ADMIN_TOKENS=$VM_SYS_ADMIN_TOKENS
           EOF
