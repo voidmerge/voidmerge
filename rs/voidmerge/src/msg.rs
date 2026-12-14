@@ -51,6 +51,9 @@ pub trait Msg: 'static + Send + Sync {
     /// List the active message channels within a context.
     fn list(&self, ctx: Arc<str>) -> BoxFut<'_, Result<Vec<Arc<str>>>>;
 
+    /// Remove all message channels within a context.
+    fn rm_ctx(&self, ctx: Arc<str>) -> BoxFut<'_, Result<()>>;
+
     /// Send a message over the channel.
     fn send(
         &self,
@@ -118,6 +121,15 @@ impl Msg for MsgMem {
 
     fn list(&self, ctx: Arc<str>) -> BoxFut<'_, Result<Vec<Arc<str>>>> {
         Box::pin(async move { Ok(self.map.lock().unwrap().msg_list(&ctx)) })
+    }
+
+    fn rm_ctx(&self, ctx: Arc<str>) -> BoxFut<'_, Result<()>> {
+        Box::pin(async move {
+            let _drop = self.map.lock().unwrap().rm_ctx(&ctx);
+            // _drop (the removed receivers) is released here, after the lock
+            // guard is dropped.
+            Ok(())
+        })
     }
 
     fn send(
@@ -239,6 +251,18 @@ impl ChanMap {
             return Some(s.send.clone());
         }
         None
+    }
+
+    fn rm_ctx(&mut self, ctx: &Arc<str>) -> Vec<DynMsgRecv> {
+        // Take every receiver out so they aren't dropped while the caller's
+        // lock is held (their `Drop` re-locks this map).
+        let mut to_drop = Vec::new();
+        if let Some(mut m) = self.map.remove(ctx) {
+            for (_, mut item) in m.drain() {
+                to_drop.extend(item.recv.take());
+            }
+        }
+        to_drop
     }
 
     fn remove(

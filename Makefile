@@ -2,6 +2,11 @@
 
 .PHONY: all test bump
 
+# Larger default stack for spawned threads. The js execution threads set
+# their own stack explicitly, but this also covers other threads (e.g. tokio
+# blocking threads) that may run v8 code in debug builds.
+export RUST_MIN_STACK ?= 33554432
+
 all: test
 
 test:

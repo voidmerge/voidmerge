@@ -233,6 +233,78 @@ export async function objRm(store: ObjStore, meta: ObjMeta): Promise<void> {
 }
 
 /**
+ * Maximum rows selected per delete batch when removing a context.
+ */
+const RM_CTX_CHUNK = 100;
+
+/**
+ * Delete every object row for `(sysPrefix, ctx)` and its R2 blobs.
+ *
+ * Chunked so a large context cannot issue one unbounded statement. The
+ * `(sys_prefix, ctx)` filter uses the primary key / `obj_ctx_app_idx`, so each
+ * batch seeks rather than scans.
+ */
+async function objRmPrefix(
+  store: ObjStore,
+  sysPrefix: string,
+  ctx: string,
+): Promise<void> {
+  for (;;) {
+    const rows = await store.db
+      .prepare(
+        "SELECT app_path FROM obj WHERE sys_prefix = ? AND ctx = ? LIMIT ?",
+      )
+      .bind(sysPrefix, ctx, RM_CTX_CHUNK)
+      .all<{ app_path: string }>();
+
+    if (rows.results.length === 0) {
+      return;
+    }
+
+    const deletes = rows.results.map((row) =>
+      store.db
+        .prepare(
+          `DELETE FROM obj
+           WHERE sys_prefix = ? AND ctx = ? AND app_path = ?
+           RETURNING r2_key`,
+        )
+        .bind(sysPrefix, ctx, row.app_path),
+    );
+
+    const results = await store.db.batch<{ r2_key: string | null }>(deletes);
+
+    const keys: string[] = [];
+    for (const result of results) {
+      for (const row of result.results) {
+        if (row.r2_key !== null && row.r2_key.length > 0) {
+          keys.push(row.r2_key);
+        }
+      }
+    }
+    if (keys.length > 0) {
+      await store.bucket.delete(keys);
+    }
+
+    if (rows.results.length < RM_CTX_CHUNK) {
+      return;
+    }
+  }
+}
+
+/**
+ * Delete every object belonging to a context.
+ *
+ * Mirrors `ObjWrap::rm_prefix` over the Rust `c`/`d`/`x` prefixes; in vm-cf the
+ * `x`/`d` documents live in `ctx_doc`, but they are included for safety so an
+ * out-of-band row cannot survive a delete. Idempotent.
+ */
+export async function objRmCtx(store: ObjStore, ctx: string): Promise<void> {
+  for (const sysPrefix of ["c", "d", "x"]) {
+    await objRmPrefix(store, sysPrefix, ctx);
+  }
+}
+
+/**
  * The parsed identity of the objects to list.
  *
  * `appPathPrefix` is a string prefix of `app_path` (which, per `parseObjMeta`,

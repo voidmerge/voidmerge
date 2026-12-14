@@ -120,6 +120,15 @@ export class Msg extends DurableObject<Env> {
   #channels = new Map<string, Channel>();
 
   /**
+   * Set while {@link Msg.rmCtx} tears down the context's channels.
+   *
+   * The WebSocket close/error handlers normally stamp `lastSocketAt`; during a
+   * delete that would immediately resurrect the key `rmCtx` just cleared, so
+   * those stamps are suppressed and the DO can abort promptly.
+   */
+  #deleting = false;
+
+  /**
    * Construct a new message Durable Object.
    */
   constructor(ctx: DurableObjectState, env: Env) {
@@ -162,6 +171,8 @@ export class Msg extends DurableObject<Env> {
    * Create a new message channel.
    */
   async msgNew(): Promise<{ msgId: string }> {
+    // A recreated context reuses this instance; clear any prior delete state.
+    this.#deleting = false;
     const msgId = randomMsgId();
     this.#channels.set(msgId, { ws: null, queue: [], createdAt: Date.now() });
     await this.#ensureAlarm();
@@ -180,6 +191,27 @@ export class Msg extends DurableObject<Env> {
       }
     }
     return { msgIdList };
+  }
+
+  /**
+   * Close every channel in the context.
+   *
+   * Called when the context is deleted. Mirrors the Rust `Msg::rm_ctx`, which
+   * drops all of a context's channels.
+   */
+  async rmCtx(): Promise<void> {
+    // Suppress the close handlers' `lastSocketAt` stamps: otherwise closing the
+    // context's sockets would re-write the key we are about to clear.
+    this.#deleting = true;
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(1001, "context deleted");
+      } catch {
+        // Already closed.
+      }
+    }
+    this.#channels.clear();
+    await this.ctx.storage.delete("lastSocketAt");
   }
 
   /**
@@ -279,7 +311,9 @@ export class Msg extends DurableObject<Env> {
     reason: string,
   ): Promise<void> {
     this.#forget(ws);
-    await this.ctx.storage.put("lastSocketAt", Date.now());
+    if (!this.#deleting) {
+      await this.ctx.storage.put("lastSocketAt", Date.now());
+    }
 
     try {
       if (
@@ -301,7 +335,9 @@ export class Msg extends DurableObject<Env> {
    */
   async webSocketError(ws: WebSocket): Promise<void> {
     this.#forget(ws);
-    await this.ctx.storage.put("lastSocketAt", Date.now());
+    if (!this.#deleting) {
+      await this.ctx.storage.put("lastSocketAt", Date.now());
+    }
     try {
       ws.close(1011, "WebSocket error");
     } catch {

@@ -48,7 +48,21 @@ jobs:
           cargo install -f --path rs/voidmerge --bin vm
 
       - name: Make Test
-        run: make test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p || true
+            ulimit -c unlimited || true
+          fi
+          make test
+
+      - name: Upload Core Dumps
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-dumps
+          path: /tmp/core.*
+          if-no-files-found: ignore
 
       - name: Check No Change
         if: runner.os == 'Linux'

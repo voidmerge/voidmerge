@@ -8,6 +8,14 @@ mod alloc;
 mod js_thread;
 mod monitor;
 
+/// Stack size for javascript execution threads.
+///
+/// deno_core / v8 can consume a significant amount of native stack,
+/// especially in debug builds. The default spawned-thread stack size
+/// (2 MiB, unless overridden by `RUST_MIN_STACK`) can overflow and crash
+/// the process with a SIGSEGV, so we explicitly request a larger stack.
+const JS_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 /// Factory function for initializing an array of default deno extensions.
 #[cfg(feature = "default_extensions")]
 pub mod default_extensions {
@@ -177,11 +185,15 @@ where
         let (call_send, call_recv) = tokio::sync::mpsc::channel(32);
         let cancel2 = cancel.clone();
         let (ready_send, ready_recv) = tokio::sync::oneshot::channel();
-        let thread = std::thread::spawn(move || {
-            js_thread::js_thread_loop::<Input, Output>(
-                config, cancel2, call_recv, ready_send,
-            )
-        });
+        let thread = std::thread::Builder::new()
+            .name("vm-js".into())
+            .stack_size(JS_THREAD_STACK_SIZE)
+            .spawn(move || {
+                js_thread::js_thread_loop::<Input, Output>(
+                    config, cancel2, call_recv, ready_send,
+                )
+            })
+            .expect("failed to spawn vm-js thread");
 
         let _ = ready_recv.await.map_err(|_| {
             JsError::Fatal(std::io::Error::other("thread setup failed"))

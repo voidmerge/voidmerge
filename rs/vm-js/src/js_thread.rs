@@ -50,6 +50,41 @@ pub fn js_thread_loop<Input, Output>(
     });
 }
 
+/// Owns the v8 isolate together with its monitor registration, guaranteeing
+/// the isolate is always destroyed *before* the monitor entry is released.
+///
+/// The monitor thread hands the `Arc<Monitor>` raw pointer to
+/// `request_interrupt`; a queued interrupt can still run on the isolate
+/// thread while the isolate is being torn down. Releasing the monitor first
+/// would let that callback dereference freed memory (use-after-free /
+/// SIGSEGV).
+///
+/// A `Drop` impl enforces this ordering no matter how the owning function
+/// exits -- including when its future is dropped mid-flight by the
+/// `tokio::select!` cancellation in [js_thread_loop], where locals would
+/// otherwise be dropped in reverse declaration order (releasing the monitor
+/// guard before the isolate).
+struct IsolateGuard {
+    js_runtime: Option<deno_core::JsRuntime>,
+    mon_g: Option<crate::monitor::MonitorGuard>,
+}
+
+impl IsolateGuard {
+    fn runtime(&mut self) -> &mut deno_core::JsRuntime {
+        self.js_runtime.as_mut().unwrap()
+    }
+}
+
+impl Drop for IsolateGuard {
+    fn drop(&mut self) {
+        // Drop the isolate first, so any queued interrupt is discarded or
+        // run before the monitor entry can be freed...
+        self.js_runtime.take();
+        // ...then release the monitor entry.
+        self.mon_g.take();
+    }
+}
+
 /// The actual javascript workhorse thread function.
 pub async fn js_thread_loop_async<Input, Output>(
     cancel: tokio_util::sync::CancellationToken,
@@ -103,13 +138,21 @@ pub async fn js_thread_loop_async<Input, Output>(
 
     // Set up call memory monitoring
     let isolate_handle = js_runtime.v8_isolate().thread_safe_handle();
-    let _mon_g = crate::monitor::register_monitor(
+    let mon_g = crate::monitor::register_monitor(
         cancel,
         isolate_handle,
         config.max_mem_bytes,
         ab_budget.clone(),
     );
-    let mon_uniq = _mon_g.0;
+    let mon_uniq = mon_g.0;
+
+    // Bundle the isolate and its monitor so they are always torn down in the
+    // safe order, even if this future is dropped for cancellation (see
+    // [IsolateGuard]).
+    let mut guard = IsolateGuard {
+        js_runtime: Some(js_runtime),
+        mon_g: Some(mon_g),
+    };
 
     // notify that the thread is up and running
     let _ = ready_send.send(());
@@ -135,7 +178,9 @@ pub async fn js_thread_loop_async<Input, Output>(
             crate::monitor::set_timeout(mon_uniq, SETUP_TIMEOUT);
 
             // execute setup code
-            let res = js_runtime.execute_script("<setup>", config.code.clone());
+            let res = guard
+                .runtime()
+                .execute_script("<setup>", config.code.clone());
 
             crate::monitor::clear_timeout(mon_uniq);
 
@@ -152,7 +197,7 @@ pub async fn js_thread_loop_async<Input, Output>(
 
         // execute the actual javascript call, responding correctly
         let call_res =
-            exec_call(&mut js_runtime, fn_name, input, timeout, mon_uniq).await;
+            exec_call(guard.runtime(), fn_name, input, timeout, mon_uniq).await;
 
         // if the arraybuffer allocator rejected an allocation at any point
         // during the call, the isolate is over its memory quota and must be

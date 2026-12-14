@@ -201,6 +201,21 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   /**
+   * Forget a deleted context.
+   *
+   * Drops the cached interval, the dirty marker, and any resolve-failure
+   * backoff so the scheduler no longer considers the context. Called by the
+   * admin `ctx-setup` delete path, after the context's documents are removed
+   * (so `#refresh` cannot rediscover it).
+   */
+  async forget(ctxName: string): Promise<void> {
+    await this.ctx.storage.delete(IV + ctxName);
+    await this.ctx.storage.delete(DIRTY + ctxName);
+    await this.ctx.storage.delete(RESOLVE_FAIL + ctxName);
+    await this.#wakeSoon();
+  }
+
+  /**
    * Wake the scheduler soon.
    *
    * Called by the watchdog `scheduled()` trigger to bootstrap or repair the

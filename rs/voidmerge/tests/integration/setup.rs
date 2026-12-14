@@ -16,6 +16,7 @@ pub struct Test {
     #[allow(dead_code)]
     pub admin: Arc<str>,
     pub server: voidmerge::server::Server,
+    pub runtime: voidmerge::Runtime,
 }
 
 impl std::ops::Deref for Test {
@@ -94,6 +95,9 @@ impl Test {
         );
         runtime.set_js(voidmerge::js::JsExecDefault::create());
         runtime.set_msg(voidmerge::msg::MsgMem::create());
+        // `Server::new` takes ownership of the handle; keep a cloneable runtime
+        // so tests can inspect the shared modules (object store, msg channels).
+        let rt = runtime.runtime();
         let server = voidmerge::server::Server::new(runtime).await.unwrap();
         server.set_sys_admin(vec![admin.clone()]).await.unwrap();
         server
@@ -120,7 +124,12 @@ impl Test {
             .await
             .unwrap();
 
-        Self { ctx, admin, server }
+        Self {
+            ctx,
+            admin,
+            server,
+            runtime: rt,
+        }
     }
 
     pub async fn test_fn_req<R: serde::de::DeserializeOwned>(
