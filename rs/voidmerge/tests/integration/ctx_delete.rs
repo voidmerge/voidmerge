@@ -18,6 +18,10 @@ async fn ctx_delete() {
         .await
         .unwrap();
 
+    // A live message channel that must be dropped by the delete.
+    let msg = test.runtime.msg().unwrap();
+    let msg_id = msg.create(test.ctx.clone()).await.unwrap();
+
     // Sanity: the context exists and its object is listed.
     assert_eq!(
         1,
@@ -70,6 +74,26 @@ async fn ctx_delete() {
             .await
             .is_err()
     );
+
+    // The persisted context documents are gone.
+    let obj = test.runtime.obj().unwrap();
+    assert!(!obj.list_ctx_all().await.unwrap().contains_key(&test.ctx));
+
+    // The persisted objects (`x`/`d`/`c`) are gone.
+    for pfx in ["x", "d", "c"] {
+        assert!(
+            obj.list(&format!("{pfx}/{}/", test.ctx), f64::MIN, u32::MAX)
+                .await
+                .unwrap()
+                .is_empty(),
+            "objects remained under {pfx}/{}",
+            test.ctx
+        );
+    }
+
+    // The context's message channels are gone.
+    assert!(msg.list(test.ctx.clone()).await.unwrap().is_empty());
+    assert!(msg.get_recv(test.ctx.clone(), msg_id).await.is_none());
 
     // Deleting an already-deleted context is idempotent.
     test.server

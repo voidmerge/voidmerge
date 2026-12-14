@@ -125,7 +125,9 @@ impl Msg for MsgMem {
 
     fn rm_ctx(&self, ctx: Arc<str>) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {
-            self.map.lock().unwrap().map.remove(&ctx);
+            let _drop = self.map.lock().unwrap().rm_ctx(&ctx);
+            // _drop (the removed receivers) is released here, after the lock
+            // guard is dropped.
             Ok(())
         })
     }
@@ -249,6 +251,18 @@ impl ChanMap {
             return Some(s.send.clone());
         }
         None
+    }
+
+    fn rm_ctx(&mut self, ctx: &Arc<str>) -> Vec<DynMsgRecv> {
+        // Take every receiver out so they aren't dropped while the caller's
+        // lock is held (their `Drop` re-locks this map).
+        let mut to_drop = Vec::new();
+        if let Some(mut m) = self.map.remove(ctx) {
+            for (_, mut item) in m.drain() {
+                to_drop.extend(item.recv.take());
+            }
+        }
+        to_drop
     }
 
     fn remove(

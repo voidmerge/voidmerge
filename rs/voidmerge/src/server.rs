@@ -171,6 +171,12 @@ impl Server {
         Ok(())
     }
 
+    /// Delete a context and all of its persisted state.
+    ///
+    /// The in-memory maps are cleared before the object store, so the context
+    /// immediately appears gone. If a later step fails the request returns an
+    /// error with the context partly removed; retrying is safe because every
+    /// step is idempotent.
     async fn ctx_delete(&self, ctx: Arc<str>) -> Result<()> {
         // Only the ctx id matters; all other setup fields are ignored.
         safe_str(&ctx)?;

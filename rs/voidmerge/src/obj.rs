@@ -212,8 +212,11 @@ impl ObjWrap {
 
     /// Delete every object whose path starts with `path_prefix`.
     pub async fn rm_prefix(&self, path_prefix: &str) -> Result<()> {
+        // Page the listing so a large context does not materialize every
+        // matching meta at once (mirrors the chunked CF `objRmPrefix`).
+        const PAGE: u32 = 1000;
         loop {
-            let list = self.list(path_prefix, f64::MIN, u32::MAX).await?;
+            let list = self.list(path_prefix, f64::MIN, PAGE).await?;
             if list.is_empty() {
                 break;
             }
