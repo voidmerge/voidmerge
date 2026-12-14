@@ -41,8 +41,10 @@ function store(c: Context<{ Bindings: Env }>): ObjStore {
 }
 
 /**
- * The scheduler stub, used to invalidate a context's cached cron interval when
- * its setup or config changes.
+ * The scheduler stub.
+ *
+ * Used to invalidate a context's cached cron interval when its setup or config
+ * changes, and to forget a context entirely when it is deleted.
  *
  * The binding shape is applied via a cast so this does not depend on the
  * generated `Env`/`Exports` types (mirrors the `Msg` cast in `vm-ops.ts`).
@@ -78,7 +80,9 @@ function msgDo(c: Context<{ Bindings: Env }>): DurableObjectNamespace<Msg> {
  *
  * Idempotent: a missing context is not an error. Documents are removed first so
  * the context immediately reads as gone to `requireCtxAdmin`; the scheduler is
- * told to forget it, then its in-memory message channels are closed.
+ * told to forget it, then its message channels are closed. If a later step
+ * fails the request 500s with the context partly removed; retrying is safe
+ * because every step is idempotent.
  */
 async function deleteCtx(
   c: Context<{ Bindings: Env }>,
@@ -87,7 +91,11 @@ async function deleteCtx(
   await rmCtxDocs(store(c), ctx);
   await objRmCtx(store(c), ctx);
   await scheduler(c).forget(ctx);
-  await msgDo(c).getByName(ctx).rmCtx();
+  // `safeStr` allows an empty context name; skip the (empty) DO name so a
+  // delete with `c: ""` does not instantiate a nameless `Msg` instance.
+  if (ctx.length > 0) {
+    await msgDo(c).getByName(ctx).rmCtx();
+  }
 }
 
 /**

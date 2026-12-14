@@ -227,6 +227,15 @@ describe("message channels", () => {
     await vi.waitFor(async () => {
       expect(await stub.msgList()).toEqual({ msgIdList: [] });
     });
+
+    // The close handler must not resurrect `lastSocketAt`, so the DO can abort
+    // promptly rather than lingering for `ABORT_MS`.
+    await vi.waitFor(async () => {
+      const last = await runInDurableObject(stub, async (_instance, state) =>
+        state.storage.get<number>("lastSocketAt"),
+      );
+      expect(last).toBeUndefined();
+    });
   });
 });
 
