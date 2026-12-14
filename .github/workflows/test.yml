@@ -56,12 +56,21 @@ jobs:
           fi
           make test
 
+      - name: Symbolize Core Dumps
+        if: failure() && runner.os == 'Linux'
+        shell: bash
+        # Never let symbolization mask the real failure / block artifact upload.
+        continue-on-error: true
+        run: ./scripts/ci-symbolize-cores.sh
+
       - name: Upload Core Dumps
         if: failure() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: core-dumps
-          path: /tmp/core.*
+          path: |
+            /tmp/core.*
+            /tmp/voidmerge-core-dumps/**
           if-no-files-found: ignore
 
       - name: Check No Change
