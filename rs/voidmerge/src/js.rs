@@ -120,6 +120,14 @@ impl std::fmt::Debug for JsResponse {
     }
 }
 
+/// Stack size for javascript execution threads.
+///
+/// deno_core / v8 can consume a significant amount of native stack,
+/// especially in debug builds. The default spawned-thread stack size
+/// (2 MiB, unless overridden by `RUST_MIN_STACK`) can overflow and crash
+/// the process with a SIGSEGV, so we explicitly request a larger stack.
+const JS_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 static MAX_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Set the max thread count. (Default: 32).
@@ -908,125 +916,131 @@ impl JsThread {
         let on_drop = D(is_ready.clone());
 
         let (cmd_send, mut cmd_recv) = tokio::sync::mpsc::channel(32);
-        let thread = std::thread::spawn(move || {
-            let on_drop = on_drop;
+        let thread = std::thread::Builder::new()
+            .name("voidmerge-js".into())
+            .stack_size(JS_THREAD_STACK_SIZE)
+            .spawn(move || {
+                let on_drop = on_drop;
 
-            let mut cur_setup;
-            let mut cur_request;
-            let mut cur_weak;
-            let mut cur_output;
+                let mut cur_setup;
+                let mut cur_request;
+                let mut cur_weak;
+                let mut cur_output;
 
-            match cmd_recv.blocking_recv() {
-                None => return,
-                Some(Cmd::Kill) => return,
-                Some(Cmd::Exec {
-                    setup,
-                    request,
-                    weak,
-                    output,
-                }) => {
-                    cur_setup = setup;
-                    cur_request = request;
-                    cur_weak = weak;
-                    cur_output = output;
-                }
-            }
-
-            loop {
-                let extensions = vec![deno_ext::vm::init()];
-
-                let opts = rustyscript::RuntimeOptions {
-                    extensions,
-                    timeout: cur_setup.timeout,
-                    max_heap_size: Some(cur_setup.heap_size),
-                    ..Default::default()
-                };
-
-                let mut rust = rustyscript::Runtime::new(opts).unwrap();
-
-                rust.put(TState::new(cur_setup.clone(), cur_weak.clone()))
-                    .unwrap();
-
-                if let Err(err) = rust.eval::<()>(&cur_setup.code) {
-                    on_drop.not_ready();
-                    let _ = cur_output.send(Err(std::io::Error::other(err)));
-                    return;
+                match cmd_recv.blocking_recv() {
+                    None => return,
+                    Some(Cmd::Kill) => return,
+                    Some(Cmd::Exec {
+                        setup,
+                        request,
+                        weak,
+                        output,
+                    }) => {
+                        cur_setup = setup;
+                        cur_request = request;
+                        cur_weak = weak;
+                        cur_output = output;
+                    }
                 }
 
                 loop {
-                    tracing::trace!(js_request = ?cur_request);
+                    let extensions = vec![deno_ext::vm::init()];
 
-                    let res: Result<JsResponse> = match rust
-                        .tokio_runtime()
-                        .block_on(async {
-                            tokio::time::timeout(
-                                cur_setup.timeout,
-                                rust.call_function_async(
-                                    None,
-                                    "vm",
-                                    rustyscript::json_args!(cur_request),
-                                ),
-                            )
-                            .await
-                        }) {
-                        Ok(Ok(r)) => Ok(r),
-                        Ok(Err(err @ rustyscript::Error::JsError(_))) => {
-                            Err(std::io::Error::other(err))
-                        }
-                        Ok(Err(err)) => {
-                            let err = if matches!(
-                                err,
-                                rustyscript::Error::Runtime(_)
-                                    | rustyscript::Error::HeapExhausted
-                            ) {
-                                std::io::Error::other(format!(
-                                    "MemoryError({err:?})"
-                                ))
-                            } else {
-                                std::io::Error::other(err)
-                            };
-                            tracing::debug!(
-                                ?err,
-                                "JS Processing Error, Aborting v8 isolate"
-                            );
-                            on_drop.not_ready();
-                            let _ = cur_output.send(Err(err));
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::debug!(
-                                "JS Timeout Error, Aborting v8 isolate"
-                            );
-                            on_drop.not_ready();
-                            let _ = cur_output
-                                .send(Err(std::io::Error::other("Timeout")));
-                            return;
-                        }
+                    let opts = rustyscript::RuntimeOptions {
+                        extensions,
+                        timeout: cur_setup.timeout,
+                        max_heap_size: Some(cur_setup.heap_size),
+                        ..Default::default()
                     };
-                    let _ = cur_output.send(res);
 
-                    match cmd_recv.blocking_recv() {
-                        None => return,
-                        Some(Cmd::Kill) => return,
-                        Some(Cmd::Exec {
-                            setup,
-                            request,
-                            weak,
-                            output,
-                        }) => {
-                            let reset = cur_setup != setup;
-                            cur_setup = setup;
-                            cur_request = request;
-                            cur_weak = weak;
-                            cur_output = output;
-                            if reset {
-                                break;
+                    let mut rust = rustyscript::Runtime::new(opts).unwrap();
+
+                    rust.put(TState::new(cur_setup.clone(), cur_weak.clone()))
+                        .unwrap();
+
+                    if let Err(err) = rust.eval::<()>(&cur_setup.code) {
+                        on_drop.not_ready();
+                        let _ =
+                            cur_output.send(Err(std::io::Error::other(err)));
+                        return;
+                    }
+
+                    loop {
+                        tracing::trace!(js_request = ?cur_request);
+
+                        let res: Result<JsResponse> = match rust
+                            .tokio_runtime()
+                            .block_on(async {
+                                tokio::time::timeout(
+                                    cur_setup.timeout,
+                                    rust.call_function_async(
+                                        None,
+                                        "vm",
+                                        rustyscript::json_args!(cur_request),
+                                    ),
+                                )
+                                .await
+                            }) {
+                            Ok(Ok(r)) => Ok(r),
+                            Ok(Err(err @ rustyscript::Error::JsError(_))) => {
+                                Err(std::io::Error::other(err))
                             }
-                        }
-                    };
+                            Ok(Err(err)) => {
+                                let err = if matches!(
+                                    err,
+                                    rustyscript::Error::Runtime(_)
+                                        | rustyscript::Error::HeapExhausted
+                                ) {
+                                    std::io::Error::other(format!(
+                                        "MemoryError({err:?})"
+                                    ))
+                                } else {
+                                    std::io::Error::other(err)
+                                };
+                                tracing::debug!(
+                                    ?err,
+                                    "JS Processing Error, Aborting v8 isolate"
+                                );
+                                on_drop.not_ready();
+                                let _ = cur_output.send(Err(err));
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!(
+                                    "JS Timeout Error, Aborting v8 isolate"
+                                );
+                                on_drop.not_ready();
+                                let _ = cur_output.send(Err(
+                                    std::io::Error::other("Timeout"),
+                                ));
+                                return;
+                            }
+                        };
+                        let _ = cur_output.send(res);
+
+                        match cmd_recv.blocking_recv() {
+                            None => return,
+                            Some(Cmd::Kill) => return,
+                            Some(Cmd::Exec {
+                                setup,
+                                request,
+                                weak,
+                                output,
+                            }) => {
+                                let reset = cur_setup != setup;
+                                cur_setup = setup;
+                                cur_request = request;
+                                cur_weak = weak;
+                                cur_output = output;
+                                if reset {
+                                    break;
+                                }
+                            }
+                        };
+                    }
                 }
-            }
-        });
+            })
+            .expect("failed to spawn js thread");
         Self {
             is_ready,
             _thread_permit: thread_permit,

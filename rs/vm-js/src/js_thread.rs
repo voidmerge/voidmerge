@@ -116,8 +116,22 @@ pub async fn js_thread_loop_async<Input, Output>(
 
     let mut did_setup = false;
 
-    // loop over the incoming call commands
-    while let Some(call) = call_recv.recv().await {
+    // Run the incoming call commands. We use a labeled loop and `break 'run`
+    // rather than `return` so that we always fall through to the explicit
+    // drops below: the isolate must be destroyed *before* the monitor guard
+    // is released.
+    //
+    // The monitor thread hands the `Arc<Monitor>` raw pointer to
+    // `request_interrupt`, and a queued interrupt can still run on the
+    // isolate thread while the isolate is being torn down. If the monitor
+    // entry were removed from the map (freeing the `Arc`) first, that
+    // callback would dereference freed memory (use-after-free / SIGSEGV).
+    'run: loop {
+        let call = match call_recv.recv().await {
+            Some(call) => call,
+            None => break 'run,
+        };
+
         let (fn_name, input, resp, timeout) = match call {
             Call::Call {
                 fn_name,
@@ -146,7 +160,7 @@ pub async fn js_thread_loop_async<Input, Output>(
                     "failed to load javascript code: {err:?}"
                 ));
                 let _ = resp.send(Err(JsError::Fatal(err)));
-                return;
+                break 'run;
             }
         }
 
@@ -162,7 +176,7 @@ pub async fn js_thread_loop_async<Input, Output>(
             let _ = resp.send(Err(Fatal(std::io::Error::other(
                 "javascript exceeded its array buffer memory quota",
             ))));
-            return;
+            break 'run;
         }
 
         match call_res {
@@ -177,10 +191,18 @@ pub async fn js_thread_loop_async<Input, Output>(
             Err(Fatal(err)) => {
                 let _ = resp.send(Err(Fatal(err)));
                 // if we got a fatal error, exit the thread loop
-                return;
+                break 'run;
             }
         }
     }
+
+    // The isolate must be fully destroyed before the monitor entry is removed
+    // from the map, so that no queued interrupt callback can dereference the
+    // `Arc<Monitor>` after it has been freed (see the comment on `'run`).
+    // `js_runtime` is declared before `_mon_g`, so the default drop order
+    // would release the monitor first; drop them explicitly in the safe order.
+    drop(js_runtime);
+    drop(_mon_g);
 }
 
 async fn exec_call<Input, Output>(
