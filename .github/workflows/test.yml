@@ -48,6 +48,7 @@ jobs:
           cargo install -f --path rs/voidmerge --bin vm
 
       - name: Make Test
+        shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p || true
