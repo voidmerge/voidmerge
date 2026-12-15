@@ -1,5 +1,5 @@
 import { CtxConfig, parseObjMeta } from "@voidmerge/voidmerge-types";
-import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
+import { getCtxDocs, type CtxDocsMemo } from "./ctx-store.js";
 import { badRequest, internalServerError } from "./errors.js";
 import { DEFAULT_HEAP_BYTES, runObjCheck } from "./fn-runner.js";
 import { log } from "./log.js";
@@ -25,6 +25,12 @@ export interface PutCtxObjectInput {
   preserveCreated: boolean;
   /** The ctx-scoped `VmOps` stub bound into the sandbox worker. */
   ops: unknown;
+  /**
+   * An optional per-request memo of already-loaded context documents (see
+   * `requestDocsMemo`). The admin obj-put route passes the memo populated by
+   * `requireCtxAdmin`, so the context's documents are read only once.
+   */
+  memo?: CtxDocsMemo;
 }
 
 /**
@@ -46,7 +52,7 @@ function store(env: Env): ObjStore {
  * @returns the finalized meta path that was stored.
  */
 export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
-  const { env, ctx, rawMeta, data, preserveCreated, ops } = input;
+  const { env, ctx, rawMeta, data, preserveCreated, ops, memo } = input;
 
   const {
     sysPrefix,
@@ -75,10 +81,7 @@ export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
   log.diag(`putCtxObject ctx=${ctx} meta=${meta} bytes=${data.length}`);
 
   const objStore = store(env);
-  const [config, setup] = await Promise.all([
-    getCtxConfig(objStore, ctx),
-    getCtxSetup(objStore, ctx),
-  ]);
+  const { config, setup } = await getCtxDocs(objStore, ctx, memo);
 
   // Follow Rust (`ObjWrap::list_ctx_all` / `Ctx::obj_check_req`): a context
   // with a setup but no config is still present and is checked against its

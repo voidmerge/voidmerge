@@ -9,6 +9,7 @@ import {
 } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  clearCtxDocsCache,
   getCtxConfig,
   getCtxSetup,
   setCtxConfig,
@@ -77,6 +78,8 @@ async function clearBucket(): Promise<void> {
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
   await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
+  // The direct DELETE bypasses the store's write-path invalidation.
+  clearCtxDocsCache();
   await clearBucket();
 });
 

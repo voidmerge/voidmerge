@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
+import { getCtxDocs, requestDocsMemo } from "./ctx-store.js";
 import { notFound, unauthorized } from "./errors.js";
 import { log } from "./log.js";
 import type { ObjStore } from "./obj-store.js";
@@ -106,10 +106,14 @@ export async function requireCtxAdmin(
 ): Promise<void> {
   const token = bearerToken(c);
 
-  const [setup, config] = await Promise.all([
-    getCtxSetup(store(c), ctx),
-    getCtxConfig(store(c), ctx),
-  ]);
+  // One statement (and one per-request decode) loads both documents; the memo
+  // is shared with the handler this authorization guards, so a later
+  // `putCtxObject` does not re-read them.
+  const { setup, config } = await getCtxDocs(
+    store(c),
+    ctx,
+    requestDocsMemo(c),
+  );
 
   // A context exists if it has a setup OR a config document; this mirrors
   // `ObjWrap::list_ctx_all`, which keys the context map off both.

@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { runInDurableObject, SELF } from "cloudflare:test";
 import { CtxConfig, CtxSetup, formatObjMeta } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
-import { getCtxConfig, getCtxSetup } from "../src/ctx-store.js";
+import { clearCtxDocsCache, getCtxConfig, getCtxSetup } from "../src/ctx-store.js";
 import type { StripeUsageConfig } from "../src/meter.js";
 import { objList, objPut, type ObjStore } from "../src/obj-store.js";
 import { SCHEDULER_NAME } from "../src/scheduler.js";
@@ -60,6 +60,8 @@ async function clearBucket(): Promise<void> {
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
   await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
+  // The direct DELETE bypasses the store's write-path invalidation.
+  clearCtxDocsCache();
   await clearBucket();
 });
 

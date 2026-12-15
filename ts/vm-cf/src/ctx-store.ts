@@ -13,6 +13,63 @@ const SETUP_KIND = "setup";
 const CONFIG_KIND = "config";
 
 /**
+ * The decoded singleton context documents for a context.
+ *
+ * Either field is `null` when that document is not stored. Both `CtxSetup` and
+ * `CtxConfig` freeze their instances, so a decoded set is safe to share across
+ * requests.
+ */
+export interface CtxDocs {
+  setup: CtxSetup | null;
+  config: CtxConfig | null;
+}
+
+/**
+ * A per-request memo of decoded context documents, keyed by context.
+ *
+ * See {@link requestDocsMemo} and {@link getCtxDocs}.
+ */
+export type CtxDocsMemo = Map<string, CtxDocs>;
+
+/**
+ * How long a decoded document set stays in the isolate-level cache, in
+ * milliseconds.
+ *
+ * Context documents change rarely (only via the admin routes), so a short TTL
+ * collapses the repeated per-request lookups on the hot paths (`handleFn`,
+ * `requireCtxAdmin`, `putCtxObject`). The trade-off is bounded staleness: a
+ * config/setup change made in another isolate (or colo) is observed within this
+ * window. Writes made in *this* isolate invalidate immediately (see
+ * {@link invalidateCtxDocs}).
+ */
+const DOC_CACHE_TTL_MS = 60_000;
+
+/**
+ * Upper bound on cached contexts per isolate.
+ *
+ * Bounds memory if a deployment hosts very many contexts. Expired entries are
+ * dropped first, then the least-recently inserted, once the bound is exceeded.
+ */
+const DOC_CACHE_MAX = 1024;
+
+/** A cache entry: the decoded docs and the time they go stale. */
+interface DocCacheEntry {
+  docs: CtxDocs;
+  expires: number;
+}
+
+/** Isolate-level cache of decoded context documents, keyed by context. */
+const docCache = new Map<string, DocCacheEntry>();
+
+/**
+ * Per-request memos, keyed by the request-scoped Hono context object.
+ *
+ * A `WeakMap` so a finished request's memo is collectable; nothing else keeps
+ * the context object alive.
+ */
+const requestMemos = new WeakMap<object, CtxDocsMemo>();
+
+/**
  * Coerce a D1 BLOB value into a `Uint8Array`.
  *
  * D1 exposes BLOBs as `ArrayBuffer`; tolerate the array/view shapes too.
@@ -28,6 +85,145 @@ function toBytes(value: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
     return new Uint8Array(value);
   }
   return new Uint8Array(value);
+}
+
+/**
+ * The per-request memo of decoded context documents for `scope`.
+ *
+ * Callers within one request (for example `requireCtxAdmin` and the
+ * `putCtxObject` it authorizes) pass the same `scope` so a document set is
+ * decoded at most once per request, independent of the isolate-level cache.
+ *
+ * The memo is a *read* cache: a write does not clear it, so it must not be
+ * reused after the same request writes a context's documents.
+ */
+export function requestDocsMemo(scope: object): CtxDocsMemo {
+  let memo = requestMemos.get(scope);
+  if (memo === undefined) {
+    memo = new Map();
+    requestMemos.set(scope, memo);
+  }
+  return memo;
+}
+
+/**
+ * Drop the isolate-level cache for `ctx`.
+ *
+ * Called by every write path so a write is immediately visible to later reads
+ * in the same isolate. Other isolates converge within {@link DOC_CACHE_TTL_MS}.
+ */
+export function invalidateCtxDocs(ctx: string): void {
+  docCache.delete(ctx);
+}
+
+/**
+ * Drop the entire isolate-level cache.
+ *
+ * A test/operational seam; the production write paths use
+ * {@link invalidateCtxDocs}.
+ */
+export function clearCtxDocsCache(): void {
+  docCache.clear();
+}
+
+/** Return the cached docs for `ctx`, or `null` on a miss or expiry. */
+function cacheGet(ctx: string): CtxDocs | null {
+  const entry = docCache.get(ctx);
+  if (entry === undefined) {
+    return null;
+  }
+  if (entry.expires <= Date.now()) {
+    docCache.delete(ctx);
+    return null;
+  }
+  return entry.docs;
+}
+
+/** Store `docs` for `ctx`, evicting stale/old entries when over the bound. */
+function cachePut(ctx: string, docs: CtxDocs): void {
+  // Delete first so a refreshed context moves to the tail; Map preserves
+  // insertion order, which is used here as recency.
+  docCache.delete(ctx);
+  docCache.set(ctx, { docs, expires: Date.now() + DOC_CACHE_TTL_MS });
+  if (docCache.size <= DOC_CACHE_MAX) {
+    return;
+  }
+  const now = Date.now();
+  for (const [key, entry] of docCache) {
+    if (entry.expires <= now) {
+      docCache.delete(key);
+    }
+  }
+  while (docCache.size > DOC_CACHE_MAX) {
+    const oldest = docCache.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    docCache.delete(oldest);
+  }
+}
+
+/**
+ * Load a context's singleton documents from D1 in a single statement.
+ *
+ * `ctx_doc`'s primary key is `(ctx, kind)`, so `WHERE ctx = ?` is a bounded
+ * range seek (at most two rows) rather than a scan.
+ */
+async function loadCtxDocs(store: ObjStore, ctx: string): Promise<CtxDocs> {
+  const res = await store.db
+    .prepare("SELECT kind, data FROM ctx_doc WHERE ctx = ?")
+    .bind(ctx)
+    .all<{
+      kind: string;
+      data: ArrayBuffer | ArrayBufferView | number[] | null;
+    }>();
+
+  let setup: CtxSetup | null = null;
+  let config: CtxConfig | null = null;
+  for (const row of res.results) {
+    if (row.data === null) {
+      continue;
+    }
+    const bytes = toBytes(row.data);
+    if (row.kind === SETUP_KIND) {
+      setup = CtxSetup.fromMsgpack(bytes);
+    } else if (row.kind === CONFIG_KIND) {
+      config = CtxConfig.fromMsgpack(bytes);
+    }
+  }
+  return { setup, config };
+}
+
+/**
+ * Read a context's singleton documents, resolving from the per-request memo,
+ * the isolate-level cache, or D1 (populating both).
+ *
+ * The single statement replaces the previous pair of `getCtxSetup`/
+ * `getCtxConfig` lookups, halving the round trips on every hot path.
+ *
+ * @param memo Optional per-request memo (see {@link requestDocsMemo}); when
+ *   given, a hit is returned without consulting the isolate cache or D1.
+ */
+export async function getCtxDocs(
+  store: ObjStore,
+  ctx: string,
+  memo?: CtxDocsMemo,
+): Promise<CtxDocs> {
+  const requestHit = memo?.get(ctx);
+  if (requestHit !== undefined) {
+    return requestHit;
+  }
+
+  const cached = cacheGet(ctx);
+  if (cached !== null) {
+    memo?.set(ctx, cached);
+    return cached;
+  }
+
+  const docs = await loadCtxDocs(store, ctx);
+  cachePut(ctx, docs);
+  memo?.set(ctx, docs);
+  return docs;
 }
 
 /**
@@ -53,24 +249,7 @@ async function putDoc(
     )
     .bind(ctx, kind, nowSecs(), data)
     .run();
-}
-
-/**
- * Read a singleton context document's raw MessagePack payload, or `null`.
- */
-async function getDoc(
-  store: ObjStore,
-  kind: string,
-  ctx: string,
-): Promise<Uint8Array | null> {
-  const row = await store.db
-    .prepare("SELECT data FROM ctx_doc WHERE ctx = ? AND kind = ?")
-    .bind(ctx, kind)
-    .first<{ data: ArrayBuffer | ArrayBufferView | number[] | null }>();
-  if (!row || row.data === null) {
-    return null;
-  }
-  return toBytes(row.data);
+  invalidateCtxDocs(ctx);
 }
 
 /**
@@ -133,6 +312,7 @@ export async function setCtxDoc(
     )
     .bind(ctx, kind, created, data)
     .run();
+  invalidateCtxDocs(ctx);
 }
 
 /**
@@ -169,6 +349,7 @@ export async function setCtxConfig(
  */
 export async function rmCtxDocs(store: ObjStore, ctx: string): Promise<void> {
   await store.db.prepare("DELETE FROM ctx_doc WHERE ctx = ?").bind(ctx).run();
+  invalidateCtxDocs(ctx);
 }
 
 /**
@@ -178,8 +359,7 @@ export async function getCtxSetup(
   store: ObjStore,
   ctx: string,
 ): Promise<CtxSetup | null> {
-  const data = await getDoc(store, SETUP_KIND, ctx);
-  return data === null ? null : CtxSetup.fromMsgpack(data);
+  return (await getCtxDocs(store, ctx)).setup;
 }
 
 /**
@@ -189,8 +369,7 @@ export async function getCtxConfig(
   store: ObjStore,
   ctx: string,
 ): Promise<CtxConfig | null> {
-  const data = await getDoc(store, CONFIG_KIND, ctx);
-  return data === null ? null : CtxConfig.fromMsgpack(data);
+  return (await getCtxDocs(store, ctx)).config;
 }
 
 /**

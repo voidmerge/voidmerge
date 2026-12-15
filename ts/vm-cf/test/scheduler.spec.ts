@@ -6,6 +6,7 @@ import {
 } from "cloudflare:test";
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
+import { clearCtxDocsCache } from "../src/ctx-store.js";
 import { SCHEDULER_NAME } from "../src/scheduler.js";
 
 const AUTH = { Authorization: "Bearer test" };
@@ -123,6 +124,8 @@ async function countObjects(ctx: string): Promise<number> {
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
   await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
+  // The direct DELETE bypasses the store's write-path invalidation.
+  clearCtxDocsCache();
   await clearBucket();
 
   // Scheduler Durable Object storage is shared across tests in this file; reset

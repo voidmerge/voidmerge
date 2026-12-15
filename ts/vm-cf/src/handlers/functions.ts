@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { getCtxConfig, getCtxSetup } from "../ctx-store.js";
+import { getCtxDocs, requestDocsMemo } from "../ctx-store.js";
 import { notFound } from "../errors.js";
 import { DEFAULT_HEAP_BYTES, runFn } from "../fn-runner.js";
 import { log } from "../log.js";
@@ -43,7 +43,13 @@ async function handleFn(
   // the last line logged before the failure identifies the step.
   log.diag(`fn start ctx=${ctx} ${c.req.method} /${path}`);
 
-  const config = await getCtxConfig(store(c), ctx);
+  // One statement loads both documents (previously two sequential reads); a
+  // missing config means an unknown context.
+  const { config, setup } = await getCtxDocs(
+    store(c),
+    ctx,
+    requestDocsMemo(c),
+  );
   if (config === null) {
     throw notFound(`invalid context: ${ctx}`);
   }
@@ -51,7 +57,6 @@ async function handleFn(
 
   // The timeout comes from the context setup; absent setup falls back to the
   // server default (10s).
-  const setup = await getCtxSetup(store(c), ctx);
   const timeoutSecs = setup?.t ?? 10.0;
   log.diag(`fn ctx=${ctx} setup loaded (timeout=${timeoutSecs}s)`);
 

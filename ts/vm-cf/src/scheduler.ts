@@ -1,5 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
-import { getCtxConfig, getCtxSetup, listCtxAll } from "./ctx-store.js";
+import {
+  getCtxDocs,
+  invalidateCtxDocs,
+  listCtxAll,
+  type CtxDocs,
+} from "./ctx-store.js";
 import { DEFAULT_HEAP_BYTES, runCodeConfig, runCron } from "./fn-runner.js";
 import { configureLog, errDetail, log } from "./log.js";
 import {
@@ -166,6 +171,15 @@ export class Scheduler extends DurableObject<Env> {
   #meterCache = new Map<string, number>();
 
   /**
+   * In-memory cache of each context's decoded documents, keyed by context.
+   *
+   * The scheduler re-reads a context's setup/config on every cron tick; caching
+   * them here (invalidated by {@link invalidate}/{@link forget}) removes those
+   * D1 round trips from the timer path. Lost to eviction, which just re-reads.
+   */
+  #docsCache = new Map<string, CtxDocs>();
+
+  /**
    * Construct the scheduler and make sure an alarm is armed.
    */
   constructor(ctx: DurableObjectState, env: Env) {
@@ -192,12 +206,31 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   /**
+   * The context's decoded documents, cached in the Durable Object.
+   *
+   * The cache is invalidated by {@link invalidate}/{@link forget} (the admin
+   * paths that change a context's documents), so the timer path never pays a
+   * D1 read once a context has been resolved.
+   */
+  async #docs(ctxName: string): Promise<CtxDocs> {
+    const cached = this.#docsCache.get(ctxName);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const docs = await getCtxDocs(this.#store(), ctxName);
+    this.#docsCache.set(ctxName, docs);
+    return docs;
+  }
+
+  /**
    * Mark a context for re-resolution and wake the scheduler soon.
    *
    * Called by the admin `ctx-setup` / `config` handlers: a config change can
    * change the requested cron interval, so the cached value must be refreshed.
    */
   async invalidate(ctxName: string): Promise<void> {
+    this.#docsCache.delete(ctxName);
+    invalidateCtxDocs(ctxName);
     await this.ctx.storage.put(DIRTY + ctxName, true);
     await this.#wakeSoon();
   }
@@ -211,6 +244,8 @@ export class Scheduler extends DurableObject<Env> {
    * (so `#refresh` cannot rediscover it).
    */
   async forget(ctxName: string): Promise<void> {
+    this.#docsCache.delete(ctxName);
+    invalidateCtxDocs(ctxName);
     await this.ctx.storage.delete(IV + ctxName);
     await this.ctx.storage.delete(DIRTY + ctxName);
     await this.ctx.storage.delete(RESOLVE_FAIL + ctxName);
@@ -456,10 +491,7 @@ export class Scheduler extends DurableObject<Env> {
 
     let entry: IntervalEntry;
     try {
-      const [config, setup] = await Promise.all([
-        getCtxConfig(this.#store(), ctxName),
-        getCtxSetup(this.#store(), ctxName),
-      ]);
+      const { config, setup } = await this.#docs(ctxName);
       if (config === null) {
         entry = { iv: 0, last: now };
       } else {
@@ -518,10 +550,7 @@ export class Scheduler extends DurableObject<Env> {
     state: TickState,
   ): Promise<void> {
     try {
-      const [config, setup] = await Promise.all([
-        getCtxConfig(this.#store(), ctxName),
-        getCtxSetup(this.#store(), ctxName),
-      ]);
+      const { config, setup } = await this.#docs(ctxName);
       if (config === null) {
         const entry = { iv: 0, last: now };
         state.ivs.set(ctxName, entry);
