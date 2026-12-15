@@ -38,9 +38,16 @@ const RUNNER_VERSION = 3;
 /**
  * The fixed wrapper module loaded into every dynamic worker.
  *
- * It imports the context's user code (a script-style IIFE bundle that assigns
- * `globalThis.vm`), installs the `globalThis.VM` capability object, and
+ * It installs the `globalThis.VM` capability object, then loads the context's
+ * user code (a script-style IIFE bundle that assigns `globalThis.vm`), and
  * dispatches a single invocation to `globalThis.vm`.
+ *
+ * The user bundle is loaded with a *dynamic* import, after `globalThis.VM`
+ * exists. A static import would evaluate the bundle before the module body
+ * runs, so top-level user code that calls `VM.ctx()` (for example
+ * constructing an `ObjMeta`) would see `globalThis.VM === undefined`. The Rust
+ * server installs `VM` from its ESM entry point before user code, so top-level
+ * `VM` use is expected to work; this preserves that ordering.
  *
  * The object check (`objCheckReq`) is exposed as an `invoke` request kind so
  * that *any* host-side obj-put path (the admin route, or the ctx-scoped
@@ -55,8 +62,11 @@ const RUNNER_VERSION = 3;
  * cached worker per context/code/environment.
  */
 const WRAPPER = `
-import 'user-code';
 import { WorkerEntrypoint } from 'cloudflare:workers';
+
+// The user bundle, loaded on first invocation (see below). Cached for the
+// isolate so it is evaluated exactly once.
+let userCodePromise = null;
 
 export class Code extends WorkerEntrypoint {
   async invoke(req) {
@@ -82,6 +92,13 @@ export class Code extends WorkerEntrypoint {
         msgList: () => ops.msgList(),
         msgSend: (input) => ops.msgSend(input),
       };
+
+      // Load the user bundle only after globalThis.VM is installed, so the
+      // bundle's top-level code can call VM.ctx() and the other capabilities.
+      if (userCodePromise === null) {
+        userCodePromise = import('user-code');
+      }
+      await userCodePromise;
 
       if (req.type === 'objCheckReq') {
         const r = await globalThis.vm({

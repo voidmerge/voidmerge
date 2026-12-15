@@ -135,6 +135,33 @@ describe("context function invocation", () => {
     expect(await res.text()).toBe("");
   });
 
+  it("evaluates user code after globalThis.VM is installed", async () => {
+    // Top-level `VM.ctx()` mirrors how `@voidmerge/voidmerge-code` builds an
+    // `ObjMeta` at module scope, and must run after the wrapper installs VM.
+    const code = `
+      const here = globalThis.VM.ctx();
+      globalThis.vm = async (req) => {
+        if (req.type !== 'fnReq') throw new Error('unexpected: ' + req.type);
+        return { type: 'fnResOk', body: new TextEncoder().encode(here) };
+      };
+    `;
+    const ctx = "fn-ctx-toplevel";
+    await req("/ctx-setup", {
+      method: "PUT",
+      headers: AUTH,
+      body: new CtxSetup({ c: ctx, t: 5, h: 1048576 }).toMsgpack(),
+    });
+    await req(`/${ctx}/_vm_/config`, {
+      method: "PUT",
+      headers: AUTH,
+      body: new CtxConfig({ c: ctx, l: code }).toMsgpack(),
+    });
+
+    const res = await req(`/${ctx}`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(ctx);
+  });
+
   it("passes the method, body, and returns status/headers", async () => {
     await setupCtx();
     const res = await fn("echo", { method: "PUT", body: "hi" });
