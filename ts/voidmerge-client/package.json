@@ -1,6 +1,6 @@
 {
   "name": "@voidmerge/voidmerge-client",
-  "version": "0.0.27",
+  "version": "0.0.28",
   "description": "VoidMerge: The open-source, developer friendly web services platform.",
   "license": "(MIT or Apache-2.0)",
   "engines": {
@@ -30,6 +30,6 @@
     "test": "npm test --include-workspace-root -w"
   },
   "dependencies": {
-    "@voidmerge/voidmerge-types": "^0.0.27"
+    "@voidmerge/voidmerge-types": "^0.0.28"
   }
 }

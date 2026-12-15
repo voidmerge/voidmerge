@@ -1,5 +1,7 @@
 # @voidmerge/voidmerge-types
 
+[![NPM Types Version](https://img.shields.io/npm/v/%40voidmerge%2Fvoidmerge-types?label=voidmerge-types)](https://www.npmjs.com/package/@voidmerge/voidmerge-types)
+
 MessagePack wire types for the [VoidMerge](https://voidmerge.com) HTTP API.
 
 The VoidMerge Rust server encodes several request bodies and responses as

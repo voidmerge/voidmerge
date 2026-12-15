@@ -13,7 +13,7 @@
     "cf-typegen": "cf workers types"
   },
   "dependencies": {
-    "@voidmerge/voidmerge-types": "^0.0.27",
+    "@voidmerge/voidmerge-types": "^0.0.28",
     "hono": "^4.9.0"
   },
   "devDependencies": {

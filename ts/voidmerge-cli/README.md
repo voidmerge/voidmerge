@@ -1,12 +1,19 @@
 # @voidmerge/voidmerge-cli
 
+[![NPM CLI Version](https://img.shields.io/npm/v/%40voidmerge%2Fvoidmerge-cli?label=voidmerge-cli)](https://www.npmjs.com/package/@voidmerge/voidmerge-cli)
+
 The VoidMerge command line tool (`vm`).
 
-This is a private workspace package: it is not published to npm and is not
-intended for direct consumption as a library. It is a TypeScript
-reimplementation of the Rust `vm` binary, built on
+This is a TypeScript reimplementation of the Rust `vm` binary, built on
 [`@voidmerge/voidmerge-client`](https://www.npmjs.com/package/@voidmerge/voidmerge-client)
-and `@voidmerge/voidmerge-types`.
+and
+[`@voidmerge/voidmerge-types`](https://www.npmjs.com/package/@voidmerge/voidmerge-types).
+
+## Install
+
+```sh
+npm install -g @voidmerge/voidmerge-cli
+```
 
 ## Commands
 
