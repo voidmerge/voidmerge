@@ -272,6 +272,68 @@ describe("voidmerge-cli", () => {
   );
 
   it(
+    "obj-backup / obj-restore (single ctx)",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          "carol",
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+      const putMeta = put.stderr.toString().trim();
+
+      const backup = await runCli([
+        "obj-backup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+      ]);
+      expect(backup.code).toEqual(0);
+      expect(backup.stdout.length).toBeGreaterThan(0);
+      expect(backup.stderr.toString()).toContain("#vm#meta#c/test/carol/");
+      expect(backup.stderr.toString()).toContain("#vm#createdGt#");
+
+      const restore = await runCli(
+        ["obj-restore", "--url", url, "--token", "test", "--context", "test"],
+        backup.stdout,
+      );
+      expect(restore.code).toEqual(0);
+      expect(restore.stderr.toString()).toContain("#vm#meta#c/test/carol/");
+      expect(restore.stderr.toString()).toContain("#vm#obj-restore#complete#");
+
+      const get = await runCli([
+        "obj-get",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--app-path",
+        "carol",
+      ]);
+      expect(get.code).toEqual(0);
+      expect(get.stdout.toString()).toEqual("hello");
+      expect(get.stderr.toString()).toContain(putMeta);
+    },
+    TIMEOUT,
+  );
+
+  it(
     "cross-CLI tar round-trip (long names)",
     async () => {
       await setup(OBJ_SIMPLE);

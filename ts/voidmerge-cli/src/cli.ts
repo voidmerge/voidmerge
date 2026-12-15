@@ -5,10 +5,12 @@ import {
   runCtxConfig,
   runCtxSetup,
   runHealth,
+  runObjBackup,
   runObjBackupStream,
   runObjGet,
   runObjList,
   runObjPut,
+  runObjRestore,
   runObjRestoreStream,
   runTest,
 } from "./commands.js";
@@ -380,6 +382,43 @@ program
   });
 
 program
+  .command("obj-backup")
+  .description(
+    "Stream a single context's objects as tar to stdout (ctxadmin)\n" +
+      "Pipe through gzip for compression",
+  )
+  .addOption(
+    new Option("--url <url>", "The server url (env: VM_URL=)")
+      .env("VM_URL")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--token <token>",
+      "The ctxadmin api token to use (env: VM_TOKEN=)",
+    )
+      .env("VM_TOKEN")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option("--context <context>", "The context to configure (env: VM_CTX=)")
+      .env("VM_CTX")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--created-gt <number>",
+      "Filter by items with created_secs larger than the supplied number. This allows for incrementals. (env: VM_CREATED_GT=) (def: 0.0)",
+    )
+      .env("VM_CREATED_GT")
+      .argParser(argF64)
+      .default(0.0),
+  )
+  .action(async (opts) => {
+    await runObjBackup(opts);
+  });
+
+program
   .command("obj-backup-stream")
   .description(
     "Stream a full server backup as tar to stdout (sysadmin)\n" +
@@ -409,6 +448,36 @@ program
   )
   .action(async (opts) => {
     await runObjBackupStream(opts);
+  });
+
+program
+  .command("obj-restore")
+  .description(
+    "Restore a single context's objects from tar on stdin (ctxadmin)\n" +
+      "This is a merge, not a wipe: an existing object with a newer\n" +
+      "created_secs is kept. Entries are written into --context, so an\n" +
+      "archive from one context can be restored into another.",
+  )
+  .addOption(
+    new Option("--url <url>", "The server url (env: VM_URL=)")
+      .env("VM_URL")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option(
+      "--token <token>",
+      "The ctxadmin api token to use (env: VM_TOKEN=)",
+    )
+      .env("VM_TOKEN")
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option("--context <context>", "The context to configure (env: VM_CTX=)")
+      .env("VM_CTX")
+      .makeOptionMandatory(),
+  )
+  .action(async (opts) => {
+    await runObjRestore(opts);
   });
 
 program
