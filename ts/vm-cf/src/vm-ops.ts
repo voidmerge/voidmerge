@@ -3,7 +3,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { putCtxObject } from "./ctx-obj.js";
 import { internalServerError, notFound } from "./errors.js";
 import type { Msg } from "./handlers/messaging.js";
-import { log } from "./log.js";
+import { configureLog, log } from "./log.js";
 import { recordMeter } from "./meter.js";
 import { objGet, objList, objRm, safeStr, type ObjStore } from "./obj-store.js";
 
@@ -31,6 +31,20 @@ export interface VmOpsProps {
  * `{ meta, data }`-style arguments the wrapper forwards.
  */
 export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
+  /**
+   * Configure the logger from the bindings.
+   *
+   * `VmOps` is a separate entrypoint and may run in an isolate that has not
+   * executed any other `configureLog` call site (for example the cron path,
+   * where the stub is minted by the `Scheduler` Durable Object). Without this,
+   * the module-level production flag would stay at its non-production default
+   * and the `ops.*` diagnostics would leak into production logs.
+   */
+  constructor(ctx: ExecutionContext, env: Env) {
+    super(ctx, env);
+    configureLog(env);
+  }
+
   /**
    * The object store backing the host's bindings.
    */

@@ -464,8 +464,8 @@ export async function runFn(input: RunFnInput): Promise<Response> {
   }
 
   // A guest 5xx is a failure even though it arrives as a well-formed
-  // `fnResOk`; log the (truncated) body so a guest that swallows its own
-  // errors is still visible.
+  // `fnResOk`. Always record the failure, but keep the body content out of
+  // production logs (it can contain user data): the body is `diag`-only.
   if (raw !== null && typeof raw === "object") {
     const result = raw as { type?: unknown; status?: unknown; body?: unknown };
     if (
@@ -473,11 +473,12 @@ export async function runFn(input: RunFnInput): Promise<Response> {
       typeof result.status === "number" &&
       result.status >= 500
     ) {
-      const text = new TextDecoder()
-        .decode(responseBody(result.body))
-        .slice(0, 500);
+      const bytes = responseBody(result.body);
       log.error(
-        `fn response ctx=${input.ctx} ${method} /${path} -> ${result.status}: ${text}`,
+        `fn response ctx=${input.ctx} ${method} /${path} -> ${result.status} (body ${bytes.byteLength} bytes)`,
+      );
+      log.diag(
+        `fn response body: ${new TextDecoder().decode(bytes).slice(0, 500)}`,
       );
     }
   }

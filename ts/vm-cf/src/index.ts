@@ -51,7 +51,11 @@ export default {
     try {
       await stub.ensure();
     } catch (err) {
+      // Log the detail, then re-throw so the platform still sees the failure
+      // (dashboard error signal / retry). The watchdog re-runs every 15
+      // minutes regardless.
       log.error("scheduled: watchdog failed", errDetail(err));
+      throw err;
     }
   },
 } satisfies ExportedHandler<Env>;
