@@ -25,11 +25,33 @@ export interface CtxDocs {
 }
 
 /**
+ * A memo entry: the decoded documents and the write-epoch they were read at.
+ *
+ * {@link getCtxDocs} treats an entry as valid only while its epoch matches the
+ * current {@link writeEpoch}, so a write in this isolate invalidates every
+ * outstanding memo entry (see {@link invalidateCtxDocs}).
+ */
+interface MemoEntry {
+  docs: CtxDocs;
+  epoch: number;
+}
+
+/**
  * A per-request memo of decoded context documents, keyed by context.
  *
  * See {@link requestDocsMemo} and {@link getCtxDocs}.
  */
-export type CtxDocsMemo = Map<string, CtxDocs>;
+export type CtxDocsMemo = Map<string, MemoEntry>;
+
+/**
+ * Monotonic counter bumped by every write.
+ *
+ * A per-request memo can be populated before a write and read after it; gating
+ * memo hits on the epoch keeps a stale entry from being served. Bumping on any
+ * write (rather than per context) over-invalidates memos slightly, which is
+ * harmless because a memo only ever covers one request.
+ */
+let writeEpoch = 0;
 
 /**
  * How long a decoded document set stays in the isolate-level cache, in
@@ -41,6 +63,10 @@ export type CtxDocsMemo = Map<string, CtxDocs>;
  * config/setup change made in another isolate (or colo) is observed within this
  * window. Writes made in *this* isolate invalidate immediately (see
  * {@link invalidateCtxDocs}).
+ *
+ * A *missing* document set (both fields `null`) is cached on the same terms, so
+ * a context created in another isolate is not visible here until the entry
+ * expires or is invalidated — the same window, applied to negative results.
  */
 const DOC_CACHE_TTL_MS = 60_000;
 
@@ -94,8 +120,8 @@ function toBytes(value: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
  * `putCtxObject` it authorizes) pass the same `scope` so a document set is
  * decoded at most once per request, independent of the isolate-level cache.
  *
- * The memo is a *read* cache: a write does not clear it, so it must not be
- * reused after the same request writes a context's documents.
+ * Entries are gated on {@link writeEpoch}, so a write within the request
+ * invalidates any memo entry it could have made stale.
  */
 export function requestDocsMemo(scope: object): CtxDocsMemo {
   let memo = requestMemos.get(scope);
@@ -110,9 +136,12 @@ export function requestDocsMemo(scope: object): CtxDocsMemo {
  * Drop the isolate-level cache for `ctx`.
  *
  * Called by every write path so a write is immediately visible to later reads
- * in the same isolate. Other isolates converge within {@link DOC_CACHE_TTL_MS}.
+ * in the same isolate. Also bumps {@link writeEpoch}, invalidating any
+ * per-request memo entry that predates the write. Other isolates converge
+ * within {@link DOC_CACHE_TTL_MS}.
  */
 export function invalidateCtxDocs(ctx: string): void {
+  writeEpoch++;
   docCache.delete(ctx);
 }
 
@@ -209,20 +238,20 @@ export async function getCtxDocs(
   ctx: string,
   memo?: CtxDocsMemo,
 ): Promise<CtxDocs> {
-  const requestHit = memo?.get(ctx);
-  if (requestHit !== undefined) {
-    return requestHit;
+  const memoHit = memo?.get(ctx);
+  if (memoHit !== undefined && memoHit.epoch === writeEpoch) {
+    return memoHit.docs;
   }
 
   const cached = cacheGet(ctx);
   if (cached !== null) {
-    memo?.set(ctx, cached);
+    memo?.set(ctx, { docs: cached, epoch: writeEpoch });
     return cached;
   }
 
   const docs = await loadCtxDocs(store, ctx);
   cachePut(ctx, docs);
-  memo?.set(ctx, docs);
+  memo?.set(ctx, { docs, epoch: writeEpoch });
   return docs;
 }
 

@@ -113,4 +113,19 @@ describe("per-request memo", () => {
 
     expect(statements).toHaveLength(1);
   });
+
+  it("is invalidated when a write bumps the write epoch", async () => {
+    const setup = new CtxSetup({ c: CTX });
+    const { store, statements } = stubStore([
+      { kind: "setup", data: setup.toMsgpack() },
+    ]);
+    const memo = requestDocsMemo({});
+
+    await getCtxDocs(store, CTX, memo);
+    // A write path invalidates the isolate cache *and* the memo.
+    invalidateCtxDocs(CTX);
+    await getCtxDocs(store, CTX, memo);
+
+    expect(statements).toHaveLength(2);
+  });
 });
