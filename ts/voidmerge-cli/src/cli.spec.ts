@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VmNodeTestServer } from "@voidmerge/voidmerge-client/vm-node-test-server";
 
@@ -388,6 +390,121 @@ describe("voidmerge-cli", () => {
       expect(rustRestore.code).toEqual(0);
 
       // The long-named object survived both directions.
+      const get = await runCli([
+        "obj-get",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+        "--app-path",
+        appPath,
+      ]);
+      expect(get.code).toEqual(0);
+      expect(get.stdout.toString()).toEqual("hello");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "rust ctx obj-backup / obj-restore (tar and zip)",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const appPath = "dave";
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          appPath,
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+
+      // Rust ctx tar backup (no --zip-file) -> TS ctx restore.
+      const rustTarBackup = await runRustCli([
+        "obj-backup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+      ]);
+      expect(rustTarBackup.code).toEqual(0);
+      expect(rustTarBackup.stdout.length).toBeGreaterThan(0);
+      expect(rustTarBackup.stderr.toString()).toContain("#vm#createdGt#");
+
+      const tsRestore = await runCli(
+        ["obj-restore", "--url", url, "--token", "test", "--context", "test"],
+        rustTarBackup.stdout,
+      );
+      expect(tsRestore.code).toEqual(0);
+      expect(tsRestore.stderr.toString()).toContain(
+        "#vm#obj-restore#complete#",
+      );
+
+      // TS ctx tar backup -> Rust ctx restore.
+      const tsTarBackup = await runCli([
+        "obj-backup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+      ]);
+      expect(tsTarBackup.code).toEqual(0);
+      const rustRestore = await runRustCli(
+        ["obj-restore", "--url", url, "--token", "test", "--context", "test"],
+        tsTarBackup.stdout,
+      );
+      expect(rustRestore.code).toEqual(0);
+      expect(rustRestore.stderr.toString()).toContain(
+        "#vm#obj-restore#complete#",
+      );
+
+      // The --zip-file path is unchanged: a Rust zip round-trip.
+      const dir = mkdtempSync(join(tmpdir(), "vm-obj-backup-"));
+      try {
+        const zipFile = join(dir, "backup.zip");
+        const zipBackup = await runRustCli([
+          "obj-backup",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--zip-file",
+          zipFile,
+        ]);
+        expect(zipBackup.code).toEqual(0);
+
+        const zipRestore = await runRustCli([
+          "obj-restore",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--zip-file",
+          zipFile,
+        ]);
+        expect(zipRestore.code).toEqual(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+
       const get = await runCli([
         "obj-get",
         "--url",
