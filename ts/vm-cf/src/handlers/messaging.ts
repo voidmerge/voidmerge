@@ -1,5 +1,6 @@
 import { MessageApp } from "@voidmerge/voidmerge-types";
 import { DurableObject } from "cloudflare:workers";
+import { configureLog, log } from "../log.js";
 import { base64UrlNoPad } from "../obj-store.js";
 import type { App } from "../types.js";
 
@@ -133,6 +134,7 @@ export class Msg extends DurableObject<Env> {
    */
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    configureLog(env);
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair("ping", "pong"),
     );
@@ -174,6 +176,7 @@ export class Msg extends DurableObject<Env> {
     // A recreated context reuses this instance; clear any prior delete state.
     this.#deleting = false;
     const msgId = randomMsgId();
+    log.diag(`msgNew ctx=${this.ctx.id.name ?? "-"} msgId=${msgId}`);
     this.#channels.set(msgId, { ws: null, queue: [], createdAt: Date.now() });
     await this.#ensureAlarm();
     return { msgId };

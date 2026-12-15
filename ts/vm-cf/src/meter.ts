@@ -1,4 +1,5 @@
 import { badRequest } from "./errors.js";
+import { log } from "./log.js";
 
 /**
  * The name of the single scheduler instance.
@@ -247,12 +248,12 @@ export function recordMeters(
     const stub = ns.getByName(SCHEDULER_NAME) as unknown as MeterRpc;
     promise = stub.recordMeters(ctx, filtered);
   } catch (err) {
-    console.error("meter: record dispatch failed", err);
+    log.error("meter: record dispatch failed", err);
     return undefined;
   }
 
   return promise.catch((err) => {
-    console.error("meter: record failed", err);
+    log.error("meter: record failed", err);
   });
 }
 
@@ -323,7 +324,7 @@ export async function reportStripe(
         },
       });
       if (!res.ok) {
-        console.error(
+        log.error(
           "stripe: failed to initiate session",
           res.status,
           await res.text(),
@@ -332,12 +333,12 @@ export async function reportStripe(
       }
       session = (await res.json()) as StripeSessionResponse;
     } catch (err) {
-      console.error("stripe: failed to initiate session", err);
+      log.error("stripe: failed to initiate session", err);
       continue;
     }
 
     if (token.requireLive && !session.livemode) {
-      console.error(
+      log.error(
         "stripe: config requires live, but stripe returned livemode false",
       );
       continue;
@@ -356,14 +357,14 @@ export async function reportStripe(
         body: JSON.stringify({ events }),
       });
       if (!res.ok) {
-        console.error(
+        log.error(
           "stripe: failed to send events",
           res.status,
           await res.text(),
         );
       }
     } catch (err) {
-      console.error("stripe: failed to send events", err);
+      log.error("stripe: failed to send events", err);
     }
   }
 }

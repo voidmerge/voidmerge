@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { getCtxConfig, getCtxSetup, listCtxAll } from "./ctx-store.js";
 import { DEFAULT_HEAP_BYTES, runCodeConfig, runCron } from "./fn-runner.js";
+import { configureLog, errDetail, log } from "./log.js";
 import {
   reportStripe,
   SCHEDULER_NAME,
@@ -169,6 +170,7 @@ export class Scheduler extends DurableObject<Env> {
    */
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    configureLog(env);
     ctx.blockConcurrencyWhile(async () => {
       await this.#ensureAlarm(nowSecs());
     });
@@ -293,7 +295,7 @@ export class Scheduler extends DurableObject<Env> {
     } catch (err) {
       // Never let the alarm surface as uncaught (which workerd would retry with
       // backoff); log and re-arm instead.
-      console.error("scheduler: tick failed", err);
+      log.error("scheduler: tick failed", errDetail(err));
       await this.#arm(now);
     }
   }
@@ -304,6 +306,7 @@ export class Scheduler extends DurableObject<Env> {
    * Exposed as a deterministic time seam for tests.
    */
   async tick(now: number): Promise<void> {
+    log.diag(`scheduler: tick now=${now}`);
     // Read the storage state a tick needs exactly once, then thread it through
     // every phase (updating the in-memory copy as work happens) so phases do
     // not re-list or re-get.
@@ -472,7 +475,7 @@ export class Scheduler extends DurableObject<Env> {
       }
       await this.ctx.storage.delete(failKey);
     } catch (err) {
-      console.error(`scheduler: code config failed for ${ctxName}`, err);
+      log.error(`scheduler: code config failed for ${ctxName}`, errDetail(err));
       entry = { iv: 0, last: now };
       await this.ctx.storage.put(failKey, now);
       state.ivs.set(ctxName, entry);
@@ -534,7 +537,7 @@ export class Scheduler extends DurableObject<Env> {
         heapBytes: setup?.h ?? DEFAULT_HEAP_BYTES,
       });
     } catch (err) {
-      console.error(`scheduler: cron failed for ${ctxName}`, err);
+      log.error(`scheduler: cron failed for ${ctxName}`, errDetail(err));
     }
     // Stamp even on failure so a broken context cannot hot-loop.
     const entry = { iv: state.ivs.get(ctxName)?.iv ?? 0, last: now };
@@ -554,7 +557,7 @@ export class Scheduler extends DurableObject<Env> {
     try {
       await objPrune(this.#store(), now);
     } catch (err) {
-      console.error("scheduler: prune failed", err);
+      log.error("scheduler: prune failed", errDetail(err));
     }
   }
 
@@ -590,7 +593,7 @@ export class Scheduler extends DurableObject<Env> {
         ]);
       }
     } catch (err) {
-      console.error("scheduler: storage meter failed", err);
+      log.error("scheduler: storage meter failed", errDetail(err));
     }
   }
 
@@ -622,7 +625,7 @@ export class Scheduler extends DurableObject<Env> {
     try {
       config = await this.getStripeConfig();
     } catch (err) {
-      console.error("scheduler: stripe config read failed", err);
+      log.error("scheduler: stripe config read failed", errDetail(err));
       return;
     }
     if (config === null) {
@@ -632,7 +635,7 @@ export class Scheduler extends DurableObject<Env> {
     try {
       await reportStripe(config, snapshot);
     } catch (err) {
-      console.error("scheduler: stripe report failed", err);
+      log.error("scheduler: stripe report failed", errDetail(err));
     }
   }
 

@@ -59,6 +59,13 @@ export default defineConfig(({ mode }) => {
         Scheduler: exports.durableObject({ storage: "sqlite" }),
       },
       env: {
+        // The deployment mode (`cf deploy --mode <env>`), e.g. `staging` or
+        // `production`. Local `cf dev` and tests fall back to `dev`.
+        //
+        // The logger treats every mode except `production` as non-production,
+        // so high-volume diagnostic lines are emitted on staging and locally
+        // but suppressed on production. See `src/log.ts`.
+        VM_CF_MODE: bindings.text(mode ?? "dev"),
         DB_CTX: bindings.d1({
           name: d1Name,
           id: dbCtxId,

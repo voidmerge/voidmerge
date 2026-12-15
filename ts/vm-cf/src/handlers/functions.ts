@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { getCtxConfig, getCtxSetup } from "../ctx-store.js";
 import { notFound } from "../errors.js";
 import { DEFAULT_HEAP_BYTES, runFn } from "../fn-runner.js";
+import { log } from "../log.js";
 import type { ObjStore } from "../obj-store.js";
 import type { App } from "../types.js";
 
@@ -38,15 +39,21 @@ async function handleFn(
   ctx: string,
   path: string,
 ): Promise<Response> {
+  // Breadcrumbs around each fallible step: if a non-HttpError is thrown here,
+  // the last line logged before the failure identifies the step.
+  log.diag(`fn start ctx=${ctx} ${c.req.method} /${path}`);
+
   const config = await getCtxConfig(store(c), ctx);
   if (config === null) {
     throw notFound(`invalid context: ${ctx}`);
   }
+  log.diag(`fn ctx=${ctx} config loaded`);
 
   // The timeout comes from the context setup; absent setup falls back to the
   // server default (10s).
   const setup = await getCtxSetup(store(c), ctx);
   const timeoutSecs = setup?.t ?? 10.0;
+  log.diag(`fn ctx=${ctx} setup loaded (timeout=${timeoutSecs}s)`);
 
   const buf = await c.req.arrayBuffer();
   const body = buf.byteLength > 0 ? new Uint8Array(buf) : undefined;
@@ -56,6 +63,7 @@ async function handleFn(
   const execution = c.executionCtx as unknown as {
     exports: { VmOps(options: { props: { ctx: string } }): unknown };
   };
+  log.diag(`fn ctx=${ctx} minting VmOps`);
   const ops = execution.exports.VmOps({ props: { ctx } });
 
   return await runFn({

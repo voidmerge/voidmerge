@@ -1,5 +1,6 @@
 import type { CtxConfig } from "@voidmerge/voidmerge-types";
 import { internalServerError } from "./errors.js";
+import { log } from "./log.js";
 import { recordMeter, recordMeters, type MeterEntry } from "./meter.js";
 
 /**
@@ -282,19 +283,22 @@ function responseBody(body: unknown): Uint8Array {
  * Mirrors `IntoResponse for JsResponse` (`rs/voidmerge/src/http_server.rs`):
  * the status defaults to 200 and invalid header entries are dropped.
  */
-function toResponse(raw: unknown): Response {
+function toResponse(raw: unknown, ctx: string): Response {
   if (raw !== null && typeof raw === "object") {
     const kind = (raw as { type?: unknown }).type;
     if (kind === "fnError" || kind === "vmError") {
       const message = (raw as { message?: unknown }).message;
-      throw internalServerError(
-        typeof message === "string" ? message : "fn error",
-      );
+      const detail = typeof message === "string" ? message : "fn error";
+      // The guest threw: infrequent and worth seeing in every environment.
+      log.error(`fn guest error ctx=${ctx}: ${detail}`);
+      throw internalServerError(detail);
     }
     if (kind !== "fnResOk") {
+      log.error(`fn invalid response ctx=${ctx}: ${String(kind)}`);
       throw internalServerError("invalid fn response");
     }
   } else {
+    log.error(`fn invalid response ctx=${ctx}`);
     throw internalServerError("invalid fn response");
   }
 
@@ -366,6 +370,7 @@ async function invoke(
   const entry = worker.getEntrypoint("Code") as unknown as CodeEntrypoint;
 
   const start = performance.now();
+  log.diag(`invoke ctx=${ctx} worker=${name}`);
 
   const invokePromise = entry.invoke(req);
   // If the wall-clock timeout below wins the race, `invokePromise` may still
@@ -381,10 +386,10 @@ async function invoke(
   // (it keeps running under `cpuMs`), but this bounds the caller.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(internalServerError("timeout")),
-      timeoutSecs * 1000,
-    );
+    timer = setTimeout(() => {
+      log.error(`invoke timeout ctx=${ctx} after ${timeoutSecs}s`);
+      reject(internalServerError("timeout"));
+    }, timeoutSecs * 1000);
   });
 
   let raw: unknown;
@@ -399,6 +404,7 @@ async function invoke(
   const elapsed = performance.now() - start;
   const ms = elapsed < 100 ? 100 : elapsed;
   const fnMibMilli = Math.floor((heapBytes * ms) / 1048576);
+  log.diag(`invoke done ctx=${ctx} elapsed=${Math.round(elapsed)}ms`);
 
   return { raw, fnMibMilli };
 }
@@ -419,6 +425,7 @@ function meterFn(input: SandboxInput, fnMibMilli: number): void {
  */
 export async function runFn(input: RunFnInput): Promise<Response> {
   const { method, path, headers, body } = input;
+  log.diag(`runFn ctx=${input.ctx} ${method} /${path}`);
   const { raw, fnMibMilli } = await invoke(input, {
     type: "fnReq",
     method,
@@ -456,7 +463,27 @@ export async function runFn(input: RunFnInput): Promise<Response> {
     input.waitUntil?.(meterPromise);
   }
 
-  return toResponse(raw);
+  // A guest 5xx is a failure even though it arrives as a well-formed
+  // `fnResOk`. Always record the failure, but keep the body content out of
+  // production logs (it can contain user data): the body is `diag`-only.
+  if (raw !== null && typeof raw === "object") {
+    const result = raw as { type?: unknown; status?: unknown; body?: unknown };
+    if (
+      result.type === "fnResOk" &&
+      typeof result.status === "number" &&
+      result.status >= 500
+    ) {
+      const bytes = responseBody(result.body);
+      log.error(
+        `fn response ctx=${input.ctx} ${method} /${path} -> ${result.status} (body ${bytes.byteLength} bytes)`,
+      );
+      log.diag(
+        `fn response body: ${new TextDecoder().decode(bytes).slice(0, 500)}`,
+      );
+    }
+  }
+
+  return toResponse(raw, input.ctx);
 }
 
 /**
@@ -490,11 +517,13 @@ export async function runObjCheck(input: RunObjCheckInput): Promise<void> {
   const kind = (raw as { type?: unknown }).type;
   if (kind === "vmError") {
     const message = (raw as { message?: unknown }).message;
-    throw internalServerError(
-      typeof message === "string" ? message : "object check failed",
-    );
+    const detail =
+      typeof message === "string" ? message : "object check failed";
+    log.error(`objCheck guest error ctx=${input.ctx}: ${detail}`);
+    throw internalServerError(detail);
   }
   if (kind !== "objCheckResOk") {
+    log.error(`objCheck invalid response ctx=${input.ctx}`);
     throw internalServerError("invalid object check response");
   }
 }
@@ -514,11 +543,12 @@ export async function runCron(input: SandboxInput): Promise<void> {
   const kind = (raw as { type?: unknown }).type;
   if (kind === "vmError") {
     const message = (raw as { message?: unknown }).message;
-    throw internalServerError(
-      typeof message === "string" ? message : "cron error",
-    );
+    const detail = typeof message === "string" ? message : "cron error";
+    log.error(`cron guest error ctx=${input.ctx}: ${detail}`);
+    throw internalServerError(detail);
   }
   if (kind !== "cronResOk") {
+    log.error(`cron invalid response ctx=${input.ctx}`);
     throw internalServerError("invalid cron response");
   }
 }
@@ -542,11 +572,12 @@ export async function runCodeConfig(
   const kind = (raw as { type?: unknown }).type;
   if (kind === "vmError") {
     const message = (raw as { message?: unknown }).message;
-    throw internalServerError(
-      typeof message === "string" ? message : "code config error",
-    );
+    const detail = typeof message === "string" ? message : "code config error";
+    log.error(`codeConfig guest error ctx=${input.ctx}: ${detail}`);
+    throw internalServerError(detail);
   }
   if (kind !== "codeConfigResOk") {
+    log.error(`codeConfig invalid response ctx=${input.ctx}`);
     throw internalServerError("invalid code config response");
   }
   const secs = (raw as { cronIntervalSecs?: unknown }).cronIntervalSecs;

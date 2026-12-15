@@ -3,6 +3,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { putCtxObject } from "./ctx-obj.js";
 import { internalServerError, notFound } from "./errors.js";
 import type { Msg } from "./handlers/messaging.js";
+import { configureLog, log } from "./log.js";
 import { recordMeter } from "./meter.js";
 import { objGet, objList, objRm, safeStr, type ObjStore } from "./obj-store.js";
 
@@ -30,6 +31,20 @@ export interface VmOpsProps {
  * `{ meta, data }`-style arguments the wrapper forwards.
  */
 export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
+  /**
+   * Configure the logger from the bindings.
+   *
+   * `VmOps` is a separate entrypoint and may run in an isolate that has not
+   * executed any other `configureLog` call site (for example the cron path,
+   * where the stub is minted by the `Scheduler` Durable Object). Without this,
+   * the module-level production flag would stay at its non-production default
+   * and the `ops.*` diagnostics would leak into production logs.
+   */
+  constructor(ctx: ExecutionContext, env: Env) {
+    super(ctx, env);
+    configureLog(env);
+  }
+
   /**
    * The object store backing the host's bindings.
    */
@@ -88,6 +103,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
     meta: string;
     data: Uint8Array;
   }): Promise<{ meta: string } | { error: string }> {
+    log.diag(`ops.objPut ctx=${this.#ctx()} meta=${input.meta}`);
     try {
       const meta = await putCtxObject({
         env: this.env,
@@ -109,6 +125,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
   async objGet(input: {
     meta: string;
   }): Promise<{ meta: string; data: Uint8Array }> {
+    log.diag(`ops.objGet ctx=${this.#ctx()} meta=${input.meta}`);
     this.#requireCtxMeta(input.meta);
     const { meta, data } = await objGet(this.#store(), input.meta);
     const meterPromise = recordMeter(
@@ -127,6 +144,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
    * Remove a context object by meta path.
    */
   async objRm(input: { meta: string }): Promise<void> {
+    log.diag(`ops.objRm ctx=${this.#ctx()} meta=${input.meta}`);
     this.#requireCtxMeta(input.meta);
     await objRm(this.#store(), input.meta);
   }
@@ -139,6 +157,9 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
     createdGt: number;
     limit: number;
   }): Promise<{ metaList: string[] }> {
+    log.diag(
+      `ops.objList ctx=${this.#ctx()} prefix=${input.appPathPrefix} limit=${input.limit}`,
+    );
     const metaList = await objList(
       this.#store(),
       {
@@ -179,6 +200,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
    * Create a new message channel in this context.
    */
   async msgNew(): Promise<{ msgId: string }> {
+    log.diag(`ops.msgNew ctx=${this.#ctx()}`);
     return await this.#msg().msgNew();
   }
 
@@ -186,6 +208,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
    * List the context's message channels that have an attached listener.
    */
   async msgList(): Promise<{ msgIdList: string[] }> {
+    log.diag(`ops.msgList ctx=${this.#ctx()}`);
     return await this.#msg().msgList();
   }
 
@@ -197,6 +220,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
    * closed is a 404.
    */
   async msgSend(input: { msgId: string; msg: Uint8Array }): Promise<void> {
+    log.diag(`ops.msgSend ctx=${this.#ctx()} msgId=${input.msgId}`);
     safeStr(input.msgId);
     const sent = await this.#msg().msgSend(input);
     if (!sent) {

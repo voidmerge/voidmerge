@@ -8,6 +8,7 @@ import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
 import { objBackupGet, objBackupList, objBackupPut } from "../backup.js";
 import { rmCtxDocs, setCtxConfig, setCtxSetup } from "../ctx-store.js";
 import { badRequest, notFound, notImplemented } from "../errors.js";
+import { log } from "../log.js";
 import { validateStripeConfig, type StripeUsageConfig } from "../meter.js";
 import { objRmCtx, safeStr, type ObjStore } from "../obj-store.js";
 import { SCHEDULER_NAME } from "../scheduler.js";
@@ -88,6 +89,7 @@ async function deleteCtx(
   c: Context<{ Bindings: Env }>,
   ctx: string,
 ): Promise<void> {
+  log.info(`ctx delete ${ctx}`);
   await rmCtxDocs(store(c), ctx);
   await objRmCtx(store(c), ctx);
   await scheduler(c).forget(ctx);
@@ -179,6 +181,7 @@ export function registerAdmin(app: App): void {
 
     checkCtxSetup(setup);
 
+    log.info(`ctx setup ${setup.c}`);
     await setCtxSetup(store(c), setup);
 
     // A new context may request cron; invalidate so the scheduler resolves it.
@@ -194,6 +197,7 @@ export function registerAdmin(app: App): void {
     await requireCtxAdmin(c, config.c);
     checkCtxConfig(config);
 
+    log.info(`ctx config ${config.c} (code: ${config.l ? "yes" : "no"})`);
     await setCtxConfig(store(c), config);
 
     // The code (and thus the requested cron interval) may have changed.
