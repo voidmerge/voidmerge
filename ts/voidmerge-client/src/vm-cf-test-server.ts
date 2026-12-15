@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { watch, type FSWatcher } from "node:fs";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -224,7 +224,7 @@ export class VmCfTestServer {
     } catch (err) {
       killProc(proc, "SIGKILL");
       if (managedPersist) {
-        await rm(persistDir, { recursive: true, force: true });
+        await removePersistDir(persistDir);
       }
       throw err;
     }
@@ -343,9 +343,24 @@ export class VmCfTestServer {
     }
 
     if (this.#managedPersist) {
-      await rm(this.#persistDir, { recursive: true, force: true });
+      await removePersistDir(this.#persistDir);
     }
   }
+}
+
+/**
+ * Remove a miniflare state directory.
+ *
+ * `maxRetries`/`retryDelay` let `fs.rm` wait out the brief window on Windows
+ * where a just-killed process still holds handles on its state files (EBUSY).
+ */
+function removePersistDir(dir: string): Promise<void> {
+  return rm(dir, {
+    recursive: true,
+    force: true,
+    maxRetries: 10,
+    retryDelay: 100,
+  });
 }
 
 /** Read and parse an optional JSON code-env file. */
@@ -510,7 +525,21 @@ function killProc(proc: ChildProcess, signal: NodeJS.Signals): void {
   if (proc.pid === undefined) {
     return;
   }
-  if (process.platform !== "win32") {
+  if (process.platform === "win32") {
+    // Windows has no process groups, and `proc.kill` only reaps the direct
+    // child (`node scripts/dev.mjs`). The `cf dev` -> Vite -> workerd
+    // grandchildren keep their file handles open, which makes the later
+    // `rm(persistDir)` fail with EBUSY. `taskkill /T` walks the tree so those
+    // handles are released before we clean up state.
+    const res = spawnSync("taskkill", ["/pid", String(proc.pid), "/t", "/f"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    if (res.error === undefined) {
+      return;
+    }
+    // taskkill unavailable: fall through to a direct kill.
+  } else {
     try {
       process.kill(-proc.pid, signal);
       return;
