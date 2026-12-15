@@ -6,6 +6,7 @@ import {
 import type { Context } from "hono";
 import { requireCtxAdmin } from "../auth.js";
 import { putCtxObject } from "../ctx-obj.js";
+import { requestDocsMemo } from "../ctx-store.js";
 import { badRequest } from "../errors.js";
 import { log } from "../log.js";
 import { recordMeter } from "../meter.js";
@@ -195,6 +196,8 @@ export function registerObjectStore(app: App): void {
       data,
       preserveCreated: true,
       ops: vmOps(c, ctx),
+      // Reuse the documents `requireCtxAdmin` just loaded for this request.
+      memo: requestDocsMemo(c),
     });
     return c.text(meta);
   });

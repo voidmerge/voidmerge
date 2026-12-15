@@ -8,7 +8,11 @@ import {
   parseObjMeta,
 } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
-import { setCtxConfig, setCtxSetup } from "../src/ctx-store.js";
+import {
+  clearCtxDocsCache,
+  setCtxConfig,
+  setCtxSetup,
+} from "../src/ctx-store.js";
 import type { ObjStore } from "../src/obj-store.js";
 
 const AUTH = { Authorization: "Bearer stub-token" };
@@ -66,6 +70,8 @@ async function clearBucket(): Promise<void> {
 beforeEach(async () => {
   await env.DB_CTX.prepare("DELETE FROM obj").run();
   await env.DB_CTX.prepare("DELETE FROM ctx_doc").run();
+  // The direct DELETE bypasses the store's write-path invalidation.
+  clearCtxDocsCache();
   await clearBucket();
 
   // Every ctxadmin route requires the target context to exist, so seed CTX

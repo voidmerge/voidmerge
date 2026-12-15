@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { getCtxConfig, getCtxSetup, listCtxAll } from "./ctx-store.js";
+import { getCtxDocs, invalidateCtxDocs, listCtxAll } from "./ctx-store.js";
 import { DEFAULT_HEAP_BYTES, runCodeConfig, runCron } from "./fn-runner.js";
 import { configureLog, errDetail, log } from "./log.js";
 import {
@@ -198,6 +198,7 @@ export class Scheduler extends DurableObject<Env> {
    * change the requested cron interval, so the cached value must be refreshed.
    */
   async invalidate(ctxName: string): Promise<void> {
+    invalidateCtxDocs(ctxName);
     await this.ctx.storage.put(DIRTY + ctxName, true);
     await this.#wakeSoon();
   }
@@ -211,6 +212,7 @@ export class Scheduler extends DurableObject<Env> {
    * (so `#refresh` cannot rediscover it).
    */
   async forget(ctxName: string): Promise<void> {
+    invalidateCtxDocs(ctxName);
     await this.ctx.storage.delete(IV + ctxName);
     await this.ctx.storage.delete(DIRTY + ctxName);
     await this.ctx.storage.delete(RESOLVE_FAIL + ctxName);
@@ -456,10 +458,7 @@ export class Scheduler extends DurableObject<Env> {
 
     let entry: IntervalEntry;
     try {
-      const [config, setup] = await Promise.all([
-        getCtxConfig(this.#store(), ctxName),
-        getCtxSetup(this.#store(), ctxName),
-      ]);
+      const { config, setup } = await getCtxDocs(this.#store(), ctxName);
       if (config === null) {
         entry = { iv: 0, last: now };
       } else {
@@ -518,10 +517,7 @@ export class Scheduler extends DurableObject<Env> {
     state: TickState,
   ): Promise<void> {
     try {
-      const [config, setup] = await Promise.all([
-        getCtxConfig(this.#store(), ctxName),
-        getCtxSetup(this.#store(), ctxName),
-      ]);
+      const { config, setup } = await getCtxDocs(this.#store(), ctxName);
       if (config === null) {
         const entry = { iv: 0, last: now };
         state.ivs.set(ctxName, entry);
