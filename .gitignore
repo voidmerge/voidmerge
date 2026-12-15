@@ -20,3 +20,4 @@ node_modules
 /ts/voidmerge-types/docs
 tsconfig.tsbuildinfo
 opencode.json
+core-dumps
