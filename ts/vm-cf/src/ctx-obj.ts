@@ -2,6 +2,7 @@ import { CtxConfig, parseObjMeta } from "@voidmerge/voidmerge-types";
 import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
 import { badRequest, internalServerError } from "./errors.js";
 import { DEFAULT_HEAP_BYTES, runObjCheck } from "./fn-runner.js";
+import { log } from "./log.js";
 import { nowSecs, objPut, safeStr, type ObjStore } from "./obj-store.js";
 
 /**
@@ -71,6 +72,7 @@ export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
   const created =
     preserveCreated && createdSecs >= 1 ? rawCreated : String(nowSecs());
   const meta = `c/${ctx}/${appPath}/${created}/${expiresSecs}/${data.length}`;
+  log.diag(`putCtxObject ctx=${ctx} meta=${meta} bytes=${data.length}`);
 
   const objStore = store(env);
   const [config, setup] = await Promise.all([
@@ -87,6 +89,11 @@ export async function putCtxObject(input: PutCtxObjectInput): Promise<string> {
   // object, so skip spinning up a dynamic worker (isolate load, guest CPU, and
   // a meter RPC) just to fail.
   if (!ctxConfig.l) {
+    // A context with no stored code cannot approve any object. This is almost
+    // always a misconfiguration, so surface it.
+    log.warn(
+      `putCtxObject ctx=${ctx} has no config code; object check cannot pass`,
+    );
     throw internalServerError("object check failed");
   }
 

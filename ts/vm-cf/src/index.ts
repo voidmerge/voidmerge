@@ -1,4 +1,5 @@
 import { createApp } from "./app.js";
+import { configureLog, errDetail, log } from "./log.js";
 import { SCHEDULER_NAME } from "./scheduler.js";
 
 /**
@@ -39,10 +40,18 @@ export default {
     env: Env,
     _ctx: ExecutionContext,
   ): Promise<void> {
+    // The scheduled trigger does not pass through the app middleware, so
+    // configure the logger here.
+    configureLog(env);
+    log.diag("scheduled: watchdog ensure");
     const ns = env.CRON as unknown as DurableObjectNamespace;
     const stub = ns.getByName(SCHEDULER_NAME) as unknown as {
       ensure(): Promise<void>;
     };
-    await stub.ensure();
+    try {
+      await stub.ensure();
+    } catch (err) {
+      log.error("scheduled: watchdog failed", errDetail(err));
+    }
   },
 } satisfies ExportedHandler<Env>;

@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { getCtxConfig, getCtxSetup } from "./ctx-store.js";
 import { notFound, unauthorized } from "./errors.js";
+import { log } from "./log.js";
 import type { ObjStore } from "./obj-store.js";
 
 /**
@@ -79,6 +80,7 @@ function tokenMatches(candidates: string[], token: string): boolean {
  */
 export function requireSysAdmin(c: Context<{ Bindings: Env }>): void {
   if (!tokenMatches(sysAdminTokens(c.env), bearerToken(c))) {
+    log.warn(`auth: sysadmin denied for ${c.req.method} ${c.req.path}`);
     throw unauthorized();
   }
 }
@@ -112,6 +114,7 @@ export async function requireCtxAdmin(
   // A context exists if it has a setup OR a config document; this mirrors
   // `ObjWrap::list_ctx_all`, which keys the context map off both.
   if (setup === null && config === null) {
+    log.diag(`auth: unknown context ${ctx}`);
     throw notFound(`no context: ${ctx}`);
   }
 
@@ -121,6 +124,7 @@ export async function requireCtxAdmin(
 
   const ctxTokens = [...(setup?.x ?? []), ...(config?.x ?? [])];
   if (!tokenMatches(ctxTokens, token)) {
+    log.warn(`auth: ctxadmin denied for ${ctx}`);
     throw unauthorized("action requires ctxadmin permissions");
   }
 }

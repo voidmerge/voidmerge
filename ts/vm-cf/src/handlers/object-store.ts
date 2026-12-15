@@ -7,6 +7,7 @@ import type { Context } from "hono";
 import { requireCtxAdmin } from "../auth.js";
 import { putCtxObject } from "../ctx-obj.js";
 import { badRequest } from "../errors.js";
+import { log } from "../log.js";
 import { recordMeter } from "../meter.js";
 import { objGet, objList, type ObjStore } from "../obj-store.js";
 import type { App } from "../types.js";
@@ -96,6 +97,7 @@ async function handleList(
   const { createdGt, limit } = listQuery(c);
   const ctx = c.req.param("ctx") ?? "";
 
+  log.diag(`obj-list ctx=${ctx} prefix=${appPathPrefix} limit=${limit}`);
   const metaList = await objList(
     store(c),
     { sysPrefix: "c", ctx, appPathPrefix },
@@ -145,6 +147,7 @@ export function registerObjectStore(app: App): void {
     const ctx = c.req.param("ctx");
     const appPath = c.req.param("app_path");
 
+    log.diag(`obj-get ctx=${ctx} appPath=${appPath}`);
     // Only the `(sys_prefix, ctx, app_path)` identity is used for the lookup;
     // the returned meta is the one stored on write.
     const lookup = formatObjMeta({
@@ -181,6 +184,7 @@ export function registerObjectStore(app: App): void {
     const path = c.req.param("path");
     const data = new Uint8Array(await c.req.arrayBuffer());
 
+    log.diag(`obj-put ctx=${ctx} path=${path} bytes=${data.length}`);
     // Route through the shared obj-put chokepoint so the context's object check
     // runs here too (it was previously skipped on this admin route). An
     // explicit/zero `created` is handled per `Server::obj_put`.
