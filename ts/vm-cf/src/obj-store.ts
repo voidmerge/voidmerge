@@ -1,4 +1,5 @@
 import { parseObjMeta, type ObjMeta } from "@voidmerge/voidmerge-types";
+import { toBytes } from "./bytes.js";
 import { badRequest, notFound } from "./errors.js";
 
 /**
@@ -12,12 +13,28 @@ export interface ObjStore {
 }
 
 /**
+ * Maximum non-empty payload size (bytes) stored inline in the D1
+ * `obj.small_blob` column rather than R2.
+ *
+ * Chosen at put time. Small payloads are inlined to avoid an R2 Class B
+ * operation and the extra round trip of a separate R2 fetch on every read.
+ * Larger payloads keep the content-addressed R2 path; empty payloads are stored
+ * in neither. Rows written before this existed have `small_blob IS NULL` and
+ * keep reading from R2 until they are re-put.
+ *
+ * NOTE: `migrations/0002_obj_inline_blob.sql` documents this threshold; keep
+ * the two in sync if it changes.
+ */
+export const MAX_INLINE_BYTES = 1024;
+
+/**
  * A row of the `obj` index table.
  */
 interface ObjRow {
   meta: ObjMeta;
   byte_length: number;
   r2_key: string | null;
+  small_blob: ArrayBuffer | ArrayBufferView | number[] | null;
 }
 
 let lastNow = 0;
@@ -119,9 +136,13 @@ export async function objPut(
     return;
   }
 
-  // Empty payloads are not written to R2; their `r2_key` stays NULL.
+  // Small payloads are stored inline in D1 to avoid an R2 Class B operation and
+  // the extra round trip on fetch. Larger payloads keep the content-addressed
+  // R2 path; empty payloads are stored in neither.
+  const inline = byteLength > 0 && byteLength <= MAX_INLINE_BYTES;
+
   let key: string | null = null;
-  if (byteLength > 0) {
+  if (byteLength > 0 && !inline) {
     key = await objKey(meta, data);
     if (existing === null || existing.r2_key !== key) {
       await store.bucket.put(key, data);
@@ -137,14 +158,15 @@ export async function objPut(
     store.db
       .prepare(
         `INSERT INTO obj
-           (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key, small_blob)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (sys_prefix, ctx, app_path) DO UPDATE SET
            created = excluded.created,
            expires = excluded.expires,
            byte_length = excluded.byte_length,
            meta = excluded.meta,
-           r2_key = excluded.r2_key
+           r2_key = excluded.r2_key,
+           small_blob = excluded.small_blob
          WHERE obj.created < excluded.created
             OR (obj.expires > 0 AND obj.expires <= ?)
          RETURNING r2_key`,
@@ -158,6 +180,7 @@ export async function objPut(
         byteLength,
         meta,
         key,
+        inline ? data : null,
         now,
       ),
   ]);
@@ -188,7 +211,7 @@ export async function objGet(
 
   const row = await store.db
     .prepare(
-      "SELECT meta, byte_length, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+      "SELECT meta, byte_length, r2_key, small_blob FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
     )
     .bind(sysPrefix, ctx, appPath)
     .first<ObjRow>();
@@ -197,7 +220,16 @@ export async function objGet(
     throw notFound(`Could not locate meta: ${meta}`);
   }
 
-  if (row.byte_length === 0 || row.r2_key === null) {
+  if (row.byte_length === 0) {
+    return { meta: row.meta, data: new Uint8Array(0) };
+  }
+
+  // Small payloads live inline in D1; only larger ones are fetched from R2.
+  if (row.small_blob !== null) {
+    return { meta: row.meta, data: toBytes(row.small_blob) };
+  }
+
+  if (row.r2_key === null) {
     return { meta: row.meta, data: new Uint8Array(0) };
   }
 

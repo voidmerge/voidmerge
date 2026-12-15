@@ -1,4 +1,5 @@
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
+import { toBytes } from "./bytes.js";
 import { nowSecs, type ObjStore } from "./obj-store.js";
 
 /**
@@ -94,24 +95,6 @@ const docCache = new Map<string, DocCacheEntry>();
  * the context object alive.
  */
 const requestMemos = new WeakMap<object, CtxDocsMemo>();
-
-/**
- * Coerce a D1 BLOB value into a `Uint8Array`.
- *
- * D1 exposes BLOBs as `ArrayBuffer`; tolerate the array/view shapes too.
- */
-function toBytes(value: ArrayBuffer | ArrayBufferView | number[]): Uint8Array {
-  if (value instanceof Uint8Array) {
-    return value;
-  }
-  if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  }
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value);
-  }
-  return new Uint8Array(value);
-}
 
 /**
  * The per-request memo of decoded context documents for `scope`.
