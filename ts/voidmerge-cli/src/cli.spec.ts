@@ -523,6 +523,115 @@ describe("voidmerge-cli", () => {
   );
 
   it(
+    "obj-restore cross-context (TS and Rust)",
+    async () => {
+      await setup(OBJ_SIMPLE);
+
+      const appPath = "erin";
+      const put = await runCli(
+        [
+          "obj-put",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          "test",
+          "--app-path",
+          appPath,
+        ],
+        new TextEncoder().encode("hello"),
+      );
+      expect(put.code).toEqual(0);
+
+      // Create a second, independently-configured context to restore into.
+      // A different ctx exercises the `meta.ctx() != ctx` rewrite branch.
+      const ctxB = "ctx-b";
+      const setupB = await runCli([
+        "ctx-setup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        ctxB,
+        "--ctx-admin",
+        "test",
+      ]);
+      expect(setupB.code).toEqual(0);
+      const configB = await runCli([
+        "ctx-config",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        ctxB,
+        "--ctx-admin",
+        "test",
+        "--code-file",
+        OBJ_SIMPLE,
+      ]);
+      expect(configB.code).toEqual(0);
+
+      // The object must land in `ctx-b`, not the source `test`.
+      const expectInCtxB = async () => {
+        const res = await runCli([
+          "obj-get",
+          "--url",
+          url,
+          "--token",
+          "test",
+          "--context",
+          ctxB,
+          "--app-path",
+          appPath,
+        ]);
+        expect(res.code).toEqual(0);
+        expect(res.stdout.toString()).toEqual("hello");
+        expect(res.stderr.toString()).toContain(`c/${ctxB}/`);
+      };
+
+      // TS backup of `test` -> TS restore into `ctx-b`.
+      const tsBackup = await runCli([
+        "obj-backup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+      ]);
+      expect(tsBackup.code).toEqual(0);
+      const tsRestore = await runCli(
+        ["obj-restore", "--url", url, "--token", "test", "--context", ctxB],
+        tsBackup.stdout,
+      );
+      expect(tsRestore.code).toEqual(0);
+      await expectInCtxB();
+
+      // Rust backup of `test` -> Rust restore into `ctx-b` (tar path).
+      const rustBackup = await runRustCli([
+        "obj-backup",
+        "--url",
+        url,
+        "--token",
+        "test",
+        "--context",
+        "test",
+      ]);
+      expect(rustBackup.code).toEqual(0);
+      const rustRestore = await runRustCli(
+        ["obj-restore", "--url", url, "--token", "test", "--context", ctxB],
+        rustBackup.stdout,
+      );
+      expect(rustRestore.code).toEqual(0);
+      await expectInCtxB();
+    },
+    TIMEOUT,
+  );
+
+  it(
     "ctx-setup / ctx-config",
     async () => {
       await setup(OBJ_SIMPLE);
