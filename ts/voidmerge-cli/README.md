@@ -18,6 +18,15 @@ The initial implementation covers the non-server commands:
 - `obj-list` — list objects in a context store (ctxadmin).
 - `obj-get` — get an object from a context store (ctxadmin).
 - `obj-put` — put an object into a context store (ctxadmin).
+- `obj-backup` — stream a single context's objects as tar to stdout (ctxadmin).
+  Both this and the Rust CLI default to tar streaming; the Rust CLI
+  additionally accepts `--zip-file` to write a local zip archive.
+- `obj-restore` — restore a single context's objects from tar on stdin
+  (ctxadmin). Both this and the Rust CLI default to tar streaming; the Rust CLI
+  additionally accepts `--zip-file` to read a local zip archive. Entries are
+  written into `--context`, so an archive from one context can be restored into
+  another. Restore is a merge, not a wipe: an existing object with a newer
+  `created_secs` is kept.
 - `obj-backup-stream` — stream a full server backup as tar to stdout (sysadmin).
 - `obj-restore-stream` — restore a full server backup from tar on stdin
   (sysadmin). Restore is a merge, not a wipe: an existing object with a newer

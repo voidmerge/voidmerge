@@ -239,30 +239,42 @@ async function writeStdout(chunk: Uint8Array): Promise<void> {
 }
 
 /**
- * Stream a full server backup as a tar archive to stdout (sysadmin).
+ * A paged source of objects for a tar backup.
  *
- * Pages the server's `obj-backup-list` (advancing `created-gt` to the largest
- * `created_secs` seen), fetches each blob, and writes one tar entry per object
- * named by its raw meta path as it goes (so the archive is never fully
- * buffered). Pipe through `gzip` for compression.
- *
- * This is a merge on restore, not a wipe: an existing object whose `created` is
- * newer than the archived one is kept.
+ * `list` returns up to one page of raw meta paths with `created_secs` greater
+ * than the supplied value; `get` fetches one object's raw data by meta path.
+ * The meta path returned by `get` is used as the tar entry name.
  */
-export async function runObjBackupStream(opts: {
-  url: string;
-  token: string;
-  createdGt?: string | number;
+interface BackupSource {
+  list(createdGt: number): Promise<{ metaList: string[] }>;
+  get(meta: string): Promise<{ meta: string; data: Uint8Array }>;
+}
+
+/**
+ * A sink for restoring objects from a tar backup.
+ *
+ * `put` stores one object by its raw meta path and returns the finalized meta.
+ */
+interface RestoreSink {
+  put(meta: string, data: Uint8Array): Promise<{ meta: string }>;
+}
+
+/**
+ * Page `source` and write one tar entry per object to stdout, named by its raw
+ * meta path (so the archive is never fully buffered). Pipe through `gzip` for
+ * compression.
+ *
+ * `created-gt` is advanced to the largest `created_secs` seen. Emits
+ * `#vm#meta#` per object and a final `#vm#createdGt#` to stderr.
+ */
+async function backupToTar(opts: {
+  source: BackupSource;
+  createdGt: number;
 }): Promise<void> {
-  let createdGt = num(opts.createdGt, 0.0);
+  let createdGt = opts.createdGt;
 
   while (true) {
-    const { metaList } = await objBackupList({
-      url: opts.url,
-      token: opts.token,
-      createdGt,
-      limit: 1000,
-    });
+    const { metaList } = await opts.source.list(createdGt);
 
     if (metaList.length === 0) {
       break;
@@ -274,11 +286,7 @@ export async function runObjBackupStream(opts: {
         createdGt = createdSecs;
       }
 
-      const { meta: outMeta, data } = await objBackupGet({
-        url: opts.url,
-        token: opts.token,
-        meta,
-      });
+      const { meta: outMeta, data } = await opts.source.get(meta);
       process.stderr.write(`#vm#meta#${outMeta}#\n`);
 
       for (const chunk of tarEntry(outMeta, data)) {
@@ -292,6 +300,62 @@ export async function runObjBackupStream(opts: {
 }
 
 /**
+ * Read a tar archive from stdin and store each entry via `sink`. Each entry's
+ * name is the object's raw meta path; the entry's data is its content.
+ *
+ * This is a merge, not a wipe: the sink applies the server's normal write
+ * rules. Emits `#vm#meta#` per object and a final `#vm#<marker>#complete#` to
+ * stderr.
+ */
+async function restoreFromTar(opts: {
+  sink: RestoreSink;
+  marker: string;
+}): Promise<void> {
+  const data = await readStdin();
+  const files = parseTar(data);
+
+  for (const file of files) {
+    if (file.type !== "file" || !file.data) {
+      continue;
+    }
+    const { meta } = await opts.sink.put(file.name, file.data);
+    process.stderr.write(`#vm#meta#${meta}#\n`);
+  }
+
+  process.stderr.write(`#vm#${opts.marker}#complete#\n`);
+}
+
+/**
+ * Stream a full server backup as a tar archive to stdout (sysadmin).
+ *
+ * Pages the server's `obj-backup-list`, fetches each blob, and writes one tar
+ * entry per object named by its raw meta path as it goes. Pipe through `gzip`
+ * for compression.
+ *
+ * This is a merge on restore, not a wipe: an existing object whose `created` is
+ * newer than the archived one is kept.
+ */
+export async function runObjBackupStream(opts: {
+  url: string;
+  token: string;
+  createdGt?: string | number;
+}): Promise<void> {
+  await backupToTar({
+    source: {
+      list: (createdGt) =>
+        objBackupList({
+          url: opts.url,
+          token: opts.token,
+          createdGt,
+          limit: 1000,
+        }),
+      get: (meta) => objBackupGet({ url: opts.url, token: opts.token, meta }),
+    },
+    createdGt: num(opts.createdGt, 0.0),
+  });
+}
+
+/**
  * Restore a full server backup from a tar archive on stdin (sysadmin).
  *
  * Each tar entry's name is the object's meta path; the entry's data is stored
@@ -301,23 +365,85 @@ export async function runObjRestoreStream(opts: {
   url: string;
   token: string;
 }): Promise<void> {
-  const data = await readStdin();
-  const files = parseTar(data);
+  await restoreFromTar({
+    sink: {
+      put: (meta, data) =>
+        objBackupPut({ url: opts.url, token: opts.token, meta, data }),
+    },
+    marker: "obj-restore-stream",
+  });
+}
 
-  for (const file of files) {
-    if (file.type !== "file" || !file.data) {
-      continue;
-    }
-    const { meta } = await objBackupPut({
-      url: opts.url,
-      token: opts.token,
-      meta: file.name,
-      data: file.data,
-    });
-    process.stderr.write(`#vm#meta#${meta}#\n`);
-  }
+/**
+ * Stream a single context's objects as a tar archive to stdout (ctxadmin).
+ *
+ * Pages the context's `obj-list`, fetches each blob via `obj-get`, and writes
+ * one tar entry per object named by its raw meta path as it goes. Pipe through
+ * `gzip` for compression.
+ *
+ * This is a merge on restore, not a wipe: an existing object whose `created` is
+ * newer than the archived one is kept.
+ */
+export async function runObjBackup(opts: {
+  url: string;
+  token: string;
+  context: string;
+  createdGt?: string | number;
+}): Promise<void> {
+  await backupToTar({
+    source: {
+      list: (createdGt) =>
+        objList({
+          url: opts.url,
+          token: opts.token,
+          ctx: opts.context,
+          appPathPrefix: "",
+          createdGt,
+          limit: 1000,
+        }),
+      get: (meta) =>
+        objGet({
+          url: opts.url,
+          token: opts.token,
+          ctx: opts.context,
+          appPath: parseObjMeta(meta).appPath,
+        }),
+    },
+    createdGt: num(opts.createdGt, 0.0),
+  });
+}
 
-  process.stderr.write("#vm#obj-restore-stream#complete#\n");
+/**
+ * Restore a single context's objects from a tar archive on stdin (ctxadmin).
+ *
+ * Each tar entry's name is the object's raw meta path. The path is parsed back
+ * into its `appPath`/`created`/`expires` components and stored via `obj-put`
+ * into `--context`, so an archive created from one context can be restored
+ * into another. This is a merge, not a wipe: an existing object whose
+ * `created` is newer than the archived one is kept.
+ */
+export async function runObjRestore(opts: {
+  url: string;
+  token: string;
+  context: string;
+}): Promise<void> {
+  await restoreFromTar({
+    sink: {
+      put: (meta, data) => {
+        const { appPath, createdSecs, expiresSecs } = parseObjMeta(meta);
+        return objPut({
+          url: opts.url,
+          token: opts.token,
+          ctx: opts.context,
+          appPath,
+          createdSecs,
+          expiresSecs,
+          data,
+        });
+      },
+    },
+    marker: "obj-restore",
+  });
 }
 
 /**

@@ -247,7 +247,7 @@ fn arg_parse() -> Result<Arg> {
                 created_gt: exp!(args, "created-gt")
                     .parse()
                     .map_err(Error::other)?,
-                zip_file: exp_path!(args, "zip-file").into(),
+                zip_file: args.as_one_path("zip-file").map(ToOwned::to_owned),
             })
         }
         "obj-restore" => {
@@ -259,7 +259,7 @@ fn arg_parse() -> Result<Arg> {
                 url: exp!(args, "url").into(),
                 token: exp!(args, "token").into(),
                 context: exp!(args, "context").into(),
-                zip_file: exp_path!(args, "zip-file").into(),
+                zip_file: args.as_one_path("zip-file").map(ToOwned::to_owned),
             })
         }
         unk => Err(Error::other(format!("unrecognised command: {unk}"))),
@@ -422,13 +422,13 @@ enum Arg {
         token: Arc<str>,
         context: Arc<str>,
         created_gt: f64,
-        zip_file: std::path::PathBuf,
+        zip_file: Option<std::path::PathBuf>,
     },
     ObjRestore {
         url: String,
         token: Arc<str>,
         context: Arc<str>,
-        zip_file: std::path::PathBuf,
+        zip_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -449,6 +449,118 @@ async fn serve(
     let server = server::Server::new(runtime).await?;
     server.set_sys_admin(sys_admin).await?;
     http_server::http_server(s, http_addr, server).await
+}
+
+/// Stream a backup of either the whole server (`scope` = `None`, sysadmin) or a
+/// single context (`scope` = `Some(ctx)`, ctxadmin) as a tar archive to stdout.
+///
+/// Pages the listing (advancing `created-gt` to the largest `created_secs`
+/// seen), fetches each blob, and writes one tar entry per object named by its
+/// raw meta path as it goes. Emits `#vm#meta#` per object and a final
+/// `#vm#createdGt#` to stderr. Pipe through `gzip` for compression.
+async fn obj_backup_tar(
+    client: &voidmerge::http_client::HttpClient,
+    url: &str,
+    token: &str,
+    scope: Option<&str>,
+    mut created_gt: f64,
+) -> Result<()> {
+    let stdout = std::io::stdout();
+    let mut tar = tar::Builder::new(stdout.lock());
+
+    loop {
+        let res = match scope {
+            None => {
+                client.obj_backup_list(url, token, created_gt, 1000).await?
+            }
+            Some(ctx) => {
+                client
+                    .obj_list(url, ctx, token, "", created_gt, 1000)
+                    .await?
+            }
+        };
+        if res.is_empty() {
+            break;
+        }
+        for meta in res {
+            let created_secs = meta.created_secs();
+            if created_secs > created_gt {
+                created_gt = created_secs;
+            }
+
+            let (meta, data) = match scope {
+                None => client.obj_backup_get(url, token, meta).await?,
+                Some(ctx) => {
+                    client.obj_get(url, ctx, token, meta.app_path()).await?
+                }
+            };
+            eprintln!("#vm#meta#{meta}#");
+
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_cksum();
+            tar.append_data(&mut header, meta.to_string(), &*data)?;
+        }
+    }
+
+    tar.finish()?;
+
+    eprintln!("#vm#createdGt#{created_gt}#");
+    Ok(())
+}
+
+/// Restore a backup from a tar archive on stdin into either the whole server
+/// (`scope` = `None`, sysadmin) or a single context (`scope` = `Some(ctx)`,
+/// ctxadmin).
+///
+/// Each tar entry's name is the object's raw meta path; the entry's data is its
+/// content. In the ctxadmin case the path is rewritten to the target context
+/// when it differs. Emits `#vm#meta#` per object and a final
+/// `#vm#{marker}#complete#` to stderr.
+async fn obj_restore_tar(
+    client: &voidmerge::http_client::HttpClient,
+    url: &str,
+    token: &str,
+    scope: Option<&str>,
+    marker: &str,
+) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut tar = tar::Archive::new(stdin.lock());
+
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let mut meta = crate::obj::ObjMeta(
+            entry.path()?.to_string_lossy().to_string().into(),
+        );
+        let mut data = Vec::new();
+        {
+            use std::io::Read;
+            entry.read_to_end(&mut data)?;
+        }
+        let data = bytes::Bytes::from(data);
+
+        let meta = match scope {
+            None => client.obj_backup_put(url, token, meta, data).await?,
+            Some(ctx) => {
+                if meta.ctx() != ctx {
+                    meta = crate::obj::ObjMeta::new_context(
+                        ctx,
+                        meta.app_path(),
+                        meta.created_secs(),
+                        meta.expires_secs(),
+                        data.len() as f64,
+                    );
+                }
+                client.obj_put(url, token, meta, data).await?
+            }
+        };
+        eprintln!("#vm#meta#{meta}#");
+    }
+
+    eprintln!("#vm#{marker}#complete#");
+    Ok(())
 }
 
 impl Arg {
@@ -712,87 +824,55 @@ impl Arg {
             Self::ObjBackupStream {
                 url,
                 token,
-                mut created_gt,
+                created_gt,
             } => {
                 let client =
                     voidmerge::http_client::HttpClient::new(Default::default());
-
-                let stdout = std::io::stdout();
-                let mut tar = tar::Builder::new(stdout.lock());
-
-                loop {
-                    let res = client
-                        .obj_backup_list(&url, &token, created_gt, 1000)
-                        .await?;
-                    if res.is_empty() {
-                        break;
-                    }
-                    for meta in res {
-                        let created_secs = meta.created_secs();
-                        if created_secs > created_gt {
-                            created_gt = created_secs;
-                        }
-
-                        let (meta, data) =
-                            client.obj_backup_get(&url, &token, meta).await?;
-                        eprintln!("#vm#meta#{meta}#");
-
-                        let mut header = tar::Header::new_gnu();
-                        header.set_size(data.len() as u64);
-                        header.set_mode(0o644);
-                        header.set_mtime(0);
-                        header.set_cksum();
-                        tar.append_data(&mut header, meta.to_string(), &*data)?;
-                    }
-                }
-
-                tar.finish()?;
-
-                eprintln!("#vm#createdGt#{created_gt}#");
-                Ok(())
+                obj_backup_tar(&client, &url, &token, None, created_gt).await
             }
             Self::ObjRestoreStream { url, token } => {
                 let client =
                     voidmerge::http_client::HttpClient::new(Default::default());
-
-                let stdin = std::io::stdin();
-                let mut tar = tar::Archive::new(stdin.lock());
-
-                for entry in tar.entries()? {
-                    let mut entry = entry?;
-                    let meta = crate::obj::ObjMeta(
-                        entry.path()?.to_string_lossy().to_string().into(),
-                    );
-                    let mut data = Vec::new();
-                    {
-                        use std::io::Read;
-                        entry.read_to_end(&mut data)?;
-                    }
-
-                    let meta = client
-                        .obj_backup_put(&url, &token, meta, data.into())
-                        .await?;
-                    eprintln!("#vm#meta#{meta}#");
-                }
-
-                eprintln!("#vm#obj-restore-stream#complete#");
-                Ok(())
+                obj_restore_tar(
+                    &client,
+                    &url,
+                    &token,
+                    None,
+                    "obj-restore-stream",
+                )
+                .await
             }
             Self::ObjBackup {
                 url,
                 token,
                 context,
-                mut created_gt,
+                created_gt,
                 zip_file,
             } => {
+                let client =
+                    voidmerge::http_client::HttpClient::new(Default::default());
+
+                let zip_file = match zip_file {
+                    Some(zip_file) => zip_file,
+                    None => {
+                        return obj_backup_tar(
+                            &client,
+                            &url,
+                            &token,
+                            Some(&context),
+                            created_gt,
+                        )
+                        .await;
+                    }
+                };
+
+                let mut created_gt = created_gt;
                 let file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(zip_file)?;
                 let mut file = zip::ZipWriter::new(file);
 
-                let client =
-                    voidmerge::http_client::HttpClient::new(Default::default());
                 loop {
                     let res = client
                         .obj_list(&url, &context, &token, "", created_gt, 1000)
@@ -840,12 +920,27 @@ impl Arg {
                 context,
                 zip_file,
             } => {
+                let client =
+                    voidmerge::http_client::HttpClient::new(Default::default());
+
+                let zip_file = match zip_file {
+                    Some(zip_file) => zip_file,
+                    None => {
+                        return obj_restore_tar(
+                            &client,
+                            &url,
+                            &token,
+                            Some(&context),
+                            "obj-restore",
+                        )
+                        .await;
+                    }
+                };
+
                 let file =
                     std::fs::OpenOptions::new().read(true).open(zip_file)?;
                 let mut file = zip::ZipArchive::new(file)?;
 
-                let client =
-                    voidmerge::http_client::HttpClient::new(Default::default());
                 for idx in 0..file.len() {
                     let (tmp, mut meta, data) =
                         tokio::task::spawn_blocking(move || {
