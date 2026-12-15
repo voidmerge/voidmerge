@@ -6,6 +6,7 @@ import {
 } from "@voidmerge/voidmerge-types";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  MAX_INLINE_BYTES,
   objGet,
   objKey,
   objList,
@@ -63,26 +64,56 @@ function bytes(s: string): Uint8Array {
 
 const empty = new Uint8Array(0);
 
+/**
+ * A payload larger than `MAX_INLINE_BYTES` (so it takes the R2 path), with
+ * distinct byte values so a mismatched read is visible.
+ */
+function big(n = 2000): Uint8Array {
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = i % 256;
+  }
+  return out;
+}
+
 /** Read the index row for a meta's identity. */
-async function rowFor(
-  m: ObjMeta,
-): Promise<{ meta: string; r2_key: string | null } | null> {
+async function rowFor(m: ObjMeta): Promise<{
+  meta: string;
+  r2_key: string | null;
+  small_blob: Uint8Array | null;
+} | null> {
   const { sysPrefix, ctx, appPath } = parseObjMeta(m);
-  return env.DB_CTX.prepare(
-    "SELECT meta, r2_key FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
+  const row = await env.DB_CTX.prepare(
+    "SELECT meta, r2_key, small_blob FROM obj WHERE sys_prefix = ? AND ctx = ? AND app_path = ?",
   )
     .bind(sysPrefix, ctx, appPath)
-    .first<{ meta: string; r2_key: string | null }>();
+    .first<{
+      meta: string;
+      r2_key: string | null;
+      small_blob: ArrayBuffer | null;
+    }>();
+  if (row === null) {
+    return null;
+  }
+  return {
+    meta: row.meta,
+    r2_key: row.r2_key,
+    small_blob: row.small_blob === null ? null : new Uint8Array(row.small_blob),
+  };
 }
 
 /** Insert an index row directly (to seed pre-existing/expired state). */
-async function seedRow(m: ObjMeta, r2Key: string): Promise<void> {
+async function seedRow(
+  m: ObjMeta,
+  r2Key: string | null,
+  smallBlob: Uint8Array | null = null,
+): Promise<void> {
   const { sysPrefix, ctx, appPath, createdSecs, expiresSecs, byteLength } =
     parseObjMeta(m);
   await env.DB_CTX.prepare(
     `INSERT INTO obj
-       (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (sys_prefix, ctx, app_path, created, expires, byte_length, meta, r2_key, small_blob)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       sysPrefix,
@@ -93,6 +124,7 @@ async function seedRow(m: ObjMeta, r2Key: string): Promise<void> {
       byteLength,
       m,
       r2Key,
+      smallBlob,
     )
     .run();
 }
@@ -117,6 +149,13 @@ describe("schema", () => {
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'obj'",
     ).first<{ name: string }>();
     expect(row?.name).toBe("obj");
+  });
+
+  it("has the obj.small_blob column from the applied migration", async () => {
+    const cols = await env.DB_CTX.prepare("PRAGMA table_info(obj)").all<{
+      name: string;
+    }>();
+    expect(cols.results.map((c) => c.name)).toContain("small_blob");
   });
 });
 
@@ -169,11 +208,42 @@ describe("objPut / objGet", () => {
     const row = await rowFor(m);
     expect(row).not.toBeNull();
     expect(row!.r2_key).toBeNull();
+    expect(row!.small_blob).toBeNull();
     expect(await r2Keys()).toEqual([]);
 
     const got = await objGet(store, m);
     expect(got.meta).toBe(m);
     expect(got.data).toEqual(empty);
+  });
+
+  it("stores a payload at the inline limit in D1, not R2", async () => {
+    const data = big(MAX_INLINE_BYTES);
+    const m = meta("small", 1, 0, data.length);
+    await objPut(store, m, data);
+
+    const row = await rowFor(m);
+    expect(row!.r2_key).toBeNull();
+    expect(row!.small_blob).toEqual(data);
+    expect(await r2Keys()).toEqual([]);
+
+    const got = await objGet(store, m);
+    expect(got.meta).toBe(m);
+    expect(got.data).toEqual(data);
+  });
+
+  it("stores a payload one byte over the inline limit in R2", async () => {
+    const data = big(MAX_INLINE_BYTES + 1);
+    const m = meta("large", 1, 0, data.length);
+    await objPut(store, m, data);
+
+    const row = await rowFor(m);
+    expect(row!.small_blob).toBeNull();
+    expect(row!.r2_key).toBe(await objKey(m, data));
+    expect(await r2Keys()).toEqual([row!.r2_key!]);
+
+    const got = await objGet(store, m);
+    expect(got.meta).toBe(m);
+    expect(got.data).toEqual(data);
   });
 
   it("rejects an empty app path", async () => {
@@ -296,8 +366,8 @@ describe("objList", () => {
 
 describe("objPut replacement rules", () => {
   it("a newer created replaces the incumbent and deletes its blob", async () => {
-    const oldData = bytes("old");
-    const newData = bytes("new");
+    const oldData = big(2000);
+    const newData = big(3000);
     const oldMeta = meta("bob", 10, 0, oldData.length);
     const newMeta = meta("bob", 20, 0, newData.length);
 
@@ -314,8 +384,8 @@ describe("objPut replacement rules", () => {
   });
 
   it("an older created loses and its blob is deleted", async () => {
-    const newData = bytes("new");
-    const oldData = bytes("old");
+    const newData = big(2000);
+    const oldData = big(3000);
     const newMeta = meta("bob", 20, 0, newData.length);
     const oldMeta = meta("bob", 10, 0, oldData.length);
 
@@ -329,8 +399,8 @@ describe("objPut replacement rules", () => {
   });
 
   it("an equal created keeps the incumbent", async () => {
-    const firstData = bytes("first");
-    const secondData = bytes("second");
+    const firstData = big(2000);
+    const secondData = big(3000);
     const firstMeta = meta("bob", 10, 0, firstData.length);
     const secondMeta = meta("bob", 10, 0, secondData.length);
 
@@ -347,7 +417,7 @@ describe("objPut replacement rules", () => {
     const staleMeta = meta("bob", 30, 1);
     await seedRow(staleMeta, "obj/stale");
 
-    const data = bytes("fresh");
+    const data = big(2000);
     const freshMeta = meta("bob", 10, 0, data.length);
     await objPut(store, freshMeta, data);
 
@@ -359,10 +429,12 @@ describe("objPut replacement rules", () => {
   it("handles transitions between empty and non-empty payloads", async () => {
     const emptyMeta = meta("bob", 10, 0, 0);
     await objPut(store, emptyMeta, empty);
-    expect((await rowFor(emptyMeta))!.r2_key).toBeNull();
+    const emptyRow = await rowFor(emptyMeta);
+    expect(emptyRow!.r2_key).toBeNull();
+    expect(emptyRow!.small_blob).toBeNull();
     expect(await r2Keys()).toEqual([]);
 
-    const data = bytes("hi");
+    const data = big(2000);
     const realMeta = meta("bob", 20, 0, data.length);
     await objPut(store, realMeta, data);
     const realRow = await rowFor(realMeta);
@@ -373,6 +445,36 @@ describe("objPut replacement rules", () => {
     await objPut(store, backMeta, empty);
     expect((await rowFor(backMeta))!.r2_key).toBeNull();
     expect(await r2Keys()).toEqual([]);
+  });
+
+  it("transitions between inline and R2 storage cleanly", async () => {
+    const small = big(MAX_INLINE_BYTES);
+    const smallMeta = meta("bob", 10, 0, small.length);
+    await objPut(store, smallMeta, small);
+    expect((await rowFor(smallMeta))!.small_blob).toEqual(small);
+    expect(await r2Keys()).toEqual([]);
+
+    // inline -> R2: the R2 blob appears, the inline blob is cleared.
+    const large = big(3000);
+    const largeMeta = meta("bob", 20, 0, large.length);
+    await objPut(store, largeMeta, large);
+    const largeRow = await rowFor(largeMeta);
+    expect(largeRow!.small_blob).toBeNull();
+    expect(largeRow!.r2_key).toBe(await objKey(largeMeta, large));
+    expect(await r2Keys()).toEqual([largeRow!.r2_key!]);
+
+    // R2 -> inline: the R2 blob is removed, the inline blob is set.
+    const small2 = big(MAX_INLINE_BYTES - 1);
+    const small2Meta = meta("bob", 30, 0, small2.length);
+    await objPut(store, small2Meta, small2);
+    const small2Row = await rowFor(small2Meta);
+    expect(small2Row!.r2_key).toBeNull();
+    expect(small2Row!.small_blob).toEqual(small2);
+    expect(await r2Keys()).toEqual([]);
+
+    const got = await objGet(store, small2Meta);
+    expect(got.meta).toBe(small2Meta);
+    expect(got.data).toEqual(small2);
   });
 });
 
@@ -388,11 +490,22 @@ describe("objRm", () => {
 
     await objRm(store, m); // missing is not an error
   });
+
+  it("removes a large object's R2 blob", async () => {
+    const data = big(2000);
+    const m = meta("bob", 10, 0, data.length);
+    await objPut(store, m, data);
+    expect(await r2Keys()).toHaveLength(1);
+
+    await objRm(store, m);
+    expect(await rowFor(m)).toBeNull();
+    expect(await r2Keys()).toEqual([]);
+  });
 });
 
 describe("objPrune", () => {
   it("removes expired rows and keeps live ones", async () => {
-    const liveData = bytes("live");
+    const liveData = big(2000);
     const liveMeta = meta("live", 10, 0, liveData.length);
     await objPut(store, liveMeta, liveData);
 
@@ -404,6 +517,16 @@ describe("objPrune", () => {
     expect(await rowFor(liveMeta)).not.toBeNull();
     expect(await rowFor(expiredMeta)).toBeNull();
     expect(await r2Keys()).toEqual([(await rowFor(liveMeta))!.r2_key!]);
+  });
+
+  it("prunes an expired inline object", async () => {
+    const deadMeta = meta("dead", 5, 1, MAX_INLINE_BYTES);
+    await seedRow(deadMeta, null, big(MAX_INLINE_BYTES));
+
+    await objPrune(store);
+
+    expect(await rowFor(deadMeta)).toBeNull();
+    expect(await r2Keys()).toEqual([]);
   });
 });
 
@@ -448,7 +571,7 @@ describe("objKey", () => {
   });
 
   it("reuses a single blob for an identical repeated put", async () => {
-    const data = bytes("hello");
+    const data = big(2000);
     const m = meta("bob", 10, 0, data.length);
 
     await objPut(store, m, data);
@@ -457,8 +580,26 @@ describe("objKey", () => {
     expect(await r2Keys()).toHaveLength(1);
   });
 
+  it("performs no R2 write for a small inline put", async () => {
+    let puts = 0;
+    const counting = {
+      put: async () => {
+        puts++;
+        return {};
+      },
+      delete: async () => {},
+    } as unknown as R2Bucket;
+
+    await objPut(
+      { db: store.db, bucket: counting },
+      meta("bob", 10, 0, 5),
+      bytes("hello"),
+    );
+    expect(puts).toBe(0);
+  });
+
   it("performs no R2 write for an identical repeated put", async () => {
-    const data = bytes("hello");
+    const data = big(2000);
     const m = meta("bob", 10, 0, data.length);
     await objPut(store, m, data);
 
