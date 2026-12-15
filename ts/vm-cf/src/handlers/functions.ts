@@ -45,11 +45,7 @@ async function handleFn(
 
   // One statement loads both documents (previously two sequential reads); a
   // missing config means an unknown context.
-  const { config, setup } = await getCtxDocs(
-    store(c),
-    ctx,
-    requestDocsMemo(c),
-  );
+  const { config, setup } = await getCtxDocs(store(c), ctx, requestDocsMemo(c));
   if (config === null) {
     throw notFound(`invalid context: ${ctx}`);
   }

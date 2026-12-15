@@ -109,11 +109,7 @@ export async function requireCtxAdmin(
   // One statement (and one per-request decode) loads both documents; the memo
   // is shared with the handler this authorization guards, so a later
   // `putCtxObject` does not re-read them.
-  const { setup, config } = await getCtxDocs(
-    store(c),
-    ctx,
-    requestDocsMemo(c),
-  );
+  const { setup, config } = await getCtxDocs(store(c), ctx, requestDocsMemo(c));
 
   // A context exists if it has a setup OR a config document; this mirrors
   // `ObjWrap::list_ctx_all`, which keys the context map off both.
