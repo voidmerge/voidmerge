@@ -380,9 +380,10 @@ async function invoke(
   const { env, ops, ctx, config, timeoutSecs, heapBytes } = input;
 
   const name = await cacheKey(ctx, config, timeoutSecs);
-  const worker = env.LOADER.get(name, () =>
-    workerCode(ctx, config, ops, timeoutSecs),
-  );
+  const worker = env.LOADER.get(name, () => {
+    log.info(`dynamic worker spawn ${name} for ctx ${ctx}`);
+    return workerCode(ctx, config, ops, timeoutSecs);
+  });
 
   const entry = worker.getEntrypoint("Code") as unknown as CodeEntrypoint;
 
