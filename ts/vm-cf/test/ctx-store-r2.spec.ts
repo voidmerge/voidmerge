@@ -182,3 +182,72 @@ describe("ctx_doc inline/spill placement", () => {
     expect(await r2Keys()).toEqual([incumbentKey]);
   });
 });
+
+describe("setCtxDoc concurrent-identical-content race", () => {
+  /**
+   * A store that models a losing write racing an identical winner.
+   *
+   * The out-of-transaction `first()` pre-read returns a stale key, while the
+   * single-transaction `batch()` incumbent SELECT observes the key a concurrent
+   * winner of the same content committed. `deleted` records every blob removal,
+   * so the test can assert the loser does not delete the shared key.
+   */
+  function racingStore(): { store: ObjStore; deleted: string[] } {
+    const deleted: string[] = [];
+    let writtenKey: string | null = null;
+
+    const db = {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async first() {
+                // Stale pre-read: the key from before the concurrent winner.
+                return { r2_key: "stale-key" };
+              },
+              async all() {
+                return { results: [] };
+              },
+            };
+          },
+        };
+      },
+      async batch() {
+        return [
+          { results: [{ r2_key: writtenKey }] },
+          { results: [] }, // the conditional upsert lost
+        ];
+      },
+    } as unknown as D1Database;
+
+    const bucket = {
+      async put(key: string) {
+        writtenKey = key;
+      },
+      async delete(key: string | string[]) {
+        for (const k of Array.isArray(key) ? key : [key]) {
+          deleted.push(k);
+        }
+      },
+      async get() {
+        return null;
+      },
+    } as unknown as R2Bucket;
+
+    return { store: { db, bucket }, deleted };
+  }
+
+  it("keeps the shared blob when the losing write's key matches the winner's", async () => {
+    const { store: racing, deleted } = racingStore();
+
+    await setCtxDoc(
+      racing,
+      "config",
+      CTX,
+      5,
+      new Uint8Array(MAX_INLINE_BYTES + 1).fill(1),
+    );
+
+    expect(deleted).toEqual([]);
+  });
+});

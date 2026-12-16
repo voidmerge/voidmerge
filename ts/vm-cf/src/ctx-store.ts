@@ -336,27 +336,34 @@ async function putDoc(
     await store.bucket.put(key, data);
   }
 
-  await store.db
-    .prepare(
-      `INSERT INTO ctx_doc (ctx, kind, created, data, r2_key, byte_length)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (ctx, kind) DO UPDATE SET
-         created = excluded.created,
-         data = excluded.data,
-         r2_key = excluded.r2_key,
-         byte_length = excluded.byte_length`,
-    )
-    .bind(
-      ctx,
-      kind,
-      nowSecs(),
-      inline ? data : new Uint8Array(0),
-      key,
-      data.length,
-    )
-    .run();
+  // Read the incumbent and upsert in one transaction (as `objPut` does), so the
+  // `oldKey` cleaned up below is the key the row held when the upsert ran, not
+  // a stale out-of-transaction pre-read.
+  const [old] = await store.db.batch<{ r2_key: string | null }>([
+    store.db
+      .prepare("SELECT r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?")
+      .bind(ctx, kind),
+    store.db
+      .prepare(
+        `INSERT INTO ctx_doc (ctx, kind, created, data, r2_key, byte_length)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (ctx, kind) DO UPDATE SET
+           created = excluded.created,
+           data = excluded.data,
+           r2_key = excluded.r2_key,
+           byte_length = excluded.byte_length`,
+      )
+      .bind(
+        ctx,
+        kind,
+        nowSecs(),
+        inline ? data : new Uint8Array(0),
+        key,
+        data.length,
+      ),
+  ]);
 
-  const oldKey = existing?.r2_key ?? null;
+  const oldKey = old.results[0]?.r2_key ?? null;
   if (oldKey !== null && oldKey !== key) {
     await store.bucket.delete(oldKey);
   }
@@ -432,31 +439,39 @@ export async function setCtxDoc(
     await store.bucket.put(key, data);
   }
 
-  // `RETURNING` distinguishes a winning conditional upsert from one the
-  // `created` guard rejected, so a rejected (losing) blob can be cleaned up.
-  const upsert = await store.db
-    .prepare(
-      `INSERT INTO ctx_doc (ctx, kind, created, data, r2_key, byte_length)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (ctx, kind) DO UPDATE SET
-         created = excluded.created,
-         data = excluded.data,
-         r2_key = excluded.r2_key,
-         byte_length = excluded.byte_length
-       WHERE ctx_doc.created < excluded.created
-       RETURNING r2_key`,
-    )
-    .bind(
-      ctx,
-      kind,
-      created,
-      inline ? data : new Uint8Array(0),
-      key,
-      data.length,
-    )
-    .all<{ r2_key: string | null }>();
+  // Read the incumbent and run the conditional upsert in one transaction, so a
+  // loser observes the winner's committed `r2_key` (as `objPut` does). With a
+  // lone out-of-transaction pre-read, a loser could compare its key against a
+  // stale incumbent and delete a content-addressed blob the winning row still
+  // references. `RETURNING` distinguishes a winning upsert from one the
+  // `created` guard rejected.
+  const [old, upsert] = await store.db.batch<{ r2_key: string | null }>([
+    store.db
+      .prepare("SELECT r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?")
+      .bind(ctx, kind),
+    store.db
+      .prepare(
+        `INSERT INTO ctx_doc (ctx, kind, created, data, r2_key, byte_length)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (ctx, kind) DO UPDATE SET
+           created = excluded.created,
+           data = excluded.data,
+           r2_key = excluded.r2_key,
+           byte_length = excluded.byte_length
+         WHERE ctx_doc.created < excluded.created
+         RETURNING r2_key`,
+      )
+      .bind(
+        ctx,
+        kind,
+        created,
+        inline ? data : new Uint8Array(0),
+        key,
+        data.length,
+      ),
+  ]);
 
-  const oldKey = existing?.r2_key ?? null;
+  const oldKey = old.results[0]?.r2_key ?? null;
   const won = upsert.results.length > 0;
   if (won) {
     if (oldKey !== null && oldKey !== key) {

@@ -15,6 +15,11 @@
 -- Both columns are nullable/defaulted, so pre-existing rows (and any row written
 -- by an older deploy) keep reading from `data` via the `r2_key IS NULL` fallback;
 -- they migrate to their correct placement only when re-written.
+--
+-- `byte_length` is authoritative only for spilled rows (`r2_key IS NOT NULL`).
+-- A row written by an older deploy (which predates this column) defaults it to
+-- 0 while keeping its payload inline, so readers must fall back to
+-- `length(data)` when `r2_key IS NULL` (see `objBackupList`).
 ALTER TABLE ctx_doc ADD COLUMN r2_key TEXT;
 ALTER TABLE ctx_doc ADD COLUMN byte_length INTEGER NOT NULL DEFAULT 0;
 

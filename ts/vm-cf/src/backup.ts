@@ -95,7 +95,9 @@ export async function objBackupList(
            WHERE sys_prefix != ? AND created > ?
          UNION ALL
          SELECT NULL AS meta, kind AS kind, ctx AS ctx, created AS created,
-                byte_length AS byte_length FROM ctx_doc WHERE created > ?
+                CASE WHEN r2_key IS NULL THEN length(data) ELSE byte_length END
+                  AS byte_length
+           FROM ctx_doc WHERE created > ?
        ) WHERE (? IS NULL OR created <= ?) ORDER BY created ASC`,
     )
     .bind(SYS_SETUP, gt, gt, cutoff, cutoff)
