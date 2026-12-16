@@ -157,6 +157,25 @@ describe("ctx_doc inline/spill placement", () => {
     expect(await r2Keys()).toHaveLength(1);
   });
 
+  it("uses a distinct key for identical content at a different created stamp", async () => {
+    const data = new Uint8Array(MAX_INLINE_BYTES + 1).fill(3);
+
+    await setCtxDoc(store, "config", CTX, 100, data);
+    const first = (await rowFor("config"))!.r2_key!;
+
+    await setCtxDoc(store, "config", CTX, 200, data);
+    const second = (await rowFor("config"))!.r2_key!;
+
+    // A `created`-less key would reuse `first`, so a later winner could
+    // reference a blob a loser had deleted (the delete-on-loss race).
+    expect(second).not.toBe(first);
+    expect(await r2Keys()).toEqual([second]);
+
+    const doc = await getCtxDoc(store, "config", CTX);
+    expect(doc!.created).toBe(200);
+    expect(doc!.data).toEqual(data);
+  });
+
   it("deletes spilled blobs when the context is removed", async () => {
     await setCtxConfig(store, bigConfig());
     await setCtxSetup(store, new CtxSetup({ c: CTX, x: ["tok"] }));

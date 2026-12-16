@@ -24,17 +24,26 @@ const CONFIG_KIND = "config";
 /**
  * Compute the content-addressed R2 key for a context document's payload.
  *
- * Mirrors {@link objKey} (`obj-store.ts`): `base64url(sha256(identity ‖ data))`,
- * so an identical rewrite reuses the same blob. `ctx` and `kind` are part of the
- * hash so distinct documents can never collide; the `ctx-doc/` prefix keeps
- * these keys out of the `obj/` namespace in the shared bucket.
+ * Mirrors {@link objKey} (`obj-store.ts`): `base64url(sha256(identity ‖ data))`.
+ * The identity includes `created` (like `objKey`'s meta, which embeds
+ * `createdSecs`), so two writes of the same content at different timestamps get
+ * distinct keys.
+ *
+ * That distinctness is load-bearing, not just hygiene: `setCtxDoc` deletes its
+ * own blob when its conditional upsert loses, on the assumption that a losing
+ * write's key is never the winner's key. With a `created`-less key, a later
+ * winner writing identical content would reuse the loser's key and inherit a
+ * just-deleted blob. `ctx`/`kind` are also part of the hash so distinct
+ * documents can never collide, and the `ctx-doc/` prefix keeps these keys out of
+ * the `obj/` namespace in the shared bucket.
  */
 async function ctxDocKey(
   ctx: string,
   kind: string,
+  created: number,
   data: Uint8Array,
 ): Promise<string> {
-  const prefix = new TextEncoder().encode(`${ctx}\0${kind}\0`);
+  const prefix = new TextEncoder().encode(`${ctx}\0${kind}\0${created}\0`);
   const buf = new Uint8Array(prefix.length + data.length);
   buf.set(prefix, 0);
   buf.set(data, prefix.length);
@@ -322,9 +331,12 @@ async function putDoc(
   data: Uint8Array,
 ): Promise<void> {
   // Small payloads stay inline in D1; larger ones spill to R2. Empty payloads
-  // are inline (the `data` column is NOT NULL). Mirrors `objPut`.
+  // are inline (the `data` column is NOT NULL). Mirrors `objPut`. Stamp
+  // `created` once and use it for both the key and the row, so the key is
+  // reproducible for this write.
   const inline = data.length <= MAX_INLINE_BYTES;
-  const key = inline ? null : await ctxDocKey(ctx, kind, data);
+  const created = nowSecs();
+  const key = inline ? null : await ctxDocKey(ctx, kind, created, data);
 
   const existing = await store.db
     .prepare("SELECT r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?")
@@ -356,7 +368,7 @@ async function putDoc(
       .bind(
         ctx,
         kind,
-        nowSecs(),
+        created,
         inline ? data : new Uint8Array(0),
         key,
         data.length,
@@ -426,9 +438,10 @@ export async function setCtxDoc(
   created: number,
   data: Uint8Array,
 ): Promise<void> {
-  // Same inline/spill placement as `putDoc`.
+  // Same inline/spill placement as `putDoc`. `created` is part of the key (see
+  // `ctxDocKey`), so a loser's key can never equal a later winner's key.
   const inline = data.length <= MAX_INLINE_BYTES;
-  const key = inline ? null : await ctxDocKey(ctx, kind, data);
+  const key = inline ? null : await ctxDocKey(ctx, kind, created, data);
 
   const existing = await store.db
     .prepare("SELECT r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?")
