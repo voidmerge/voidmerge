@@ -1,17 +1,78 @@
 import { CtxConfig, CtxSetup } from "@voidmerge/voidmerge-types";
 import { toBytes } from "./bytes.js";
-import { nowSecs, type ObjStore } from "./obj-store.js";
+import { notFound } from "./errors.js";
+import {
+  base64UrlNoPad,
+  MAX_INLINE_BYTES,
+  nowSecs,
+  type ObjStore,
+} from "./obj-store.js";
 
 /**
  * The `kind` discriminator for the two singleton context documents.
  *
  * Mirrors `ObjMeta::SYS_CTX_SETUP` (`x`) and `ObjMeta::SYS_CTX_CONFIG` (`d`)
  * in `rs/voidmerge/src/obj.rs`, minus the sys-prefix encoding: these documents
- * are stored directly in the `ctx_doc` table rather than routed through the
- * generic object store (which would cost an R2 Class B read per lookup).
+ * have their own `ctx_doc` row per `(ctx, kind)`. Payloads at most
+ * {@link MAX_INLINE_BYTES} stay inline in `data`; larger ones (a config's code
+ * bundle, say) are spilled to the content-addressed R2 bucket and referenced by
+ * `r2_key`, mirroring the `obj` table.
  */
 const SETUP_KIND = "setup";
 const CONFIG_KIND = "config";
+
+/**
+ * Compute the content-addressed R2 key for a context document's payload.
+ *
+ * Mirrors {@link objKey} (`obj-store.ts`): `base64url(sha256(identity ‖ data))`,
+ * so an identical rewrite reuses the same blob. `ctx` and `kind` are part of the
+ * hash so distinct documents can never collide; the `ctx-doc/` prefix keeps
+ * these keys out of the `obj/` namespace in the shared bucket.
+ */
+async function ctxDocKey(
+  ctx: string,
+  kind: string,
+  data: Uint8Array,
+): Promise<string> {
+  const prefix = new TextEncoder().encode(`${ctx}\0${kind}\0`);
+  const buf = new Uint8Array(prefix.length + data.length);
+  buf.set(prefix, 0);
+  buf.set(data, prefix.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  return `ctx-doc/${base64UrlNoPad(digest)}`;
+}
+
+/**
+ * A raw `ctx_doc` payload column pair, as selected from D1.
+ */
+interface CtxDocDataRow {
+  data: ArrayBuffer | ArrayBufferView | number[] | null;
+  r2_key: string | null;
+}
+
+/**
+ * Resolve a context document's payload bytes.
+ *
+ * Reads the inline `data` column, or fetches the spilled blob named by
+ * `r2_key`. Returns `null` only when neither holds a payload. Throws when the
+ * row points at an R2 blob that no longer exists (data loss, not a miss).
+ */
+async function readCtxDocData(
+  store: ObjStore,
+  row: CtxDocDataRow,
+): Promise<Uint8Array | null> {
+  if (row.r2_key !== null) {
+    const obj = await store.bucket.get(row.r2_key);
+    if (obj === null) {
+      throw notFound(`Could not locate ctx_doc blob: ${row.r2_key}`);
+    }
+    return new Uint8Array(await obj.arrayBuffer());
+  }
+  if (row.data === null) {
+    return null;
+  }
+  return toBytes(row.data);
+}
 
 /**
  * The decoded singleton context documents for a context.
@@ -183,23 +244,32 @@ function cachePut(ctx: string, docs: CtxDocs): void {
  */
 async function loadCtxDocs(store: ObjStore, ctx: string): Promise<CtxDocs> {
   const res = await store.db
-    .prepare("SELECT kind, data FROM ctx_doc WHERE ctx = ?")
+    .prepare("SELECT kind, data, r2_key FROM ctx_doc WHERE ctx = ?")
     .bind(ctx)
     .all<{
       kind: string;
       data: ArrayBuffer | ArrayBufferView | number[] | null;
+      r2_key: string | null;
     }>();
+
+  // Resolve the (at most two) rows' payloads in parallel: a spilled document
+  // costs one R2 Class B read, but only on a cache miss (see `getCtxDocs`).
+  const resolved = await Promise.all(
+    res.results.map(async (row) => ({
+      kind: row.kind,
+      bytes: await readCtxDocData(store, row),
+    })),
+  );
 
   let setup: CtxSetup | null = null;
   let config: CtxConfig | null = null;
-  for (const row of res.results) {
-    if (row.data === null) {
+  for (const { kind, bytes } of resolved) {
+    if (bytes === null) {
       continue;
     }
-    const bytes = toBytes(row.data);
-    if (row.kind === SETUP_KIND) {
+    if (kind === SETUP_KIND) {
       setup = CtxSetup.fromMsgpack(bytes);
-    } else if (row.kind === CONFIG_KIND) {
+    } else if (kind === CONFIG_KIND) {
       config = CtxConfig.fromMsgpack(bytes);
     }
   }
@@ -251,16 +321,45 @@ async function putDoc(
   ctx: string,
   data: Uint8Array,
 ): Promise<void> {
+  // Small payloads stay inline in D1; larger ones spill to R2. Empty payloads
+  // are inline (the `data` column is NOT NULL). Mirrors `objPut`.
+  const inline = data.length <= MAX_INLINE_BYTES;
+  const key = inline ? null : await ctxDocKey(ctx, kind, data);
+
+  const existing = await store.db
+    .prepare("SELECT r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?")
+    .bind(ctx, kind)
+    .first<{ r2_key: string | null }>();
+
+  // Skip the R2 write when the same content-addressed blob is already there.
+  if (key !== null && existing?.r2_key !== key) {
+    await store.bucket.put(key, data);
+  }
+
   await store.db
     .prepare(
-      `INSERT INTO ctx_doc (ctx, kind, created, data)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO ctx_doc (ctx, kind, created, data, r2_key, byte_length)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT (ctx, kind) DO UPDATE SET
          created = excluded.created,
-         data = excluded.data`,
+         data = excluded.data,
+         r2_key = excluded.r2_key,
+         byte_length = excluded.byte_length`,
     )
-    .bind(ctx, kind, nowSecs(), data)
+    .bind(
+      ctx,
+      kind,
+      nowSecs(),
+      inline ? data : new Uint8Array(0),
+      key,
+      data.length,
+    )
     .run();
+
+  const oldKey = existing?.r2_key ?? null;
+  if (oldKey !== null && oldKey !== key) {
+    await store.bucket.delete(oldKey);
+  }
   invalidateCtxDocs(ctx);
 }
 
@@ -286,16 +385,23 @@ export async function getCtxDoc(
   ctx: string,
 ): Promise<CtxDocRow | null> {
   const row = await store.db
-    .prepare("SELECT created, data FROM ctx_doc WHERE ctx = ? AND kind = ?")
+    .prepare(
+      "SELECT created, data, r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?",
+    )
     .bind(ctx, kind)
     .first<{
       created: number;
       data: ArrayBuffer | ArrayBufferView | number[] | null;
+      r2_key: string | null;
     }>();
-  if (!row || row.data === null) {
+  if (!row) {
     return null;
   }
-  return { created: row.created, data: toBytes(row.data) };
+  const data = await readCtxDocData(store, row);
+  if (data === null) {
+    return null;
+  }
+  return { created: row.created, data };
 }
 
 /**
@@ -313,17 +419,53 @@ export async function setCtxDoc(
   created: number,
   data: Uint8Array,
 ): Promise<void> {
-  await store.db
+  // Same inline/spill placement as `putDoc`.
+  const inline = data.length <= MAX_INLINE_BYTES;
+  const key = inline ? null : await ctxDocKey(ctx, kind, data);
+
+  const existing = await store.db
+    .prepare("SELECT r2_key FROM ctx_doc WHERE ctx = ? AND kind = ?")
+    .bind(ctx, kind)
+    .first<{ r2_key: string | null }>();
+
+  if (key !== null && existing?.r2_key !== key) {
+    await store.bucket.put(key, data);
+  }
+
+  // `RETURNING` distinguishes a winning conditional upsert from one the
+  // `created` guard rejected, so a rejected (losing) blob can be cleaned up.
+  const upsert = await store.db
     .prepare(
-      `INSERT INTO ctx_doc (ctx, kind, created, data)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO ctx_doc (ctx, kind, created, data, r2_key, byte_length)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT (ctx, kind) DO UPDATE SET
          created = excluded.created,
-         data = excluded.data
-       WHERE ctx_doc.created < excluded.created`,
+         data = excluded.data,
+         r2_key = excluded.r2_key,
+         byte_length = excluded.byte_length
+       WHERE ctx_doc.created < excluded.created
+       RETURNING r2_key`,
     )
-    .bind(ctx, kind, created, data)
-    .run();
+    .bind(
+      ctx,
+      kind,
+      created,
+      inline ? data : new Uint8Array(0),
+      key,
+      data.length,
+    )
+    .all<{ r2_key: string | null }>();
+
+  const oldKey = existing?.r2_key ?? null;
+  const won = upsert.results.length > 0;
+  if (won) {
+    if (oldKey !== null && oldKey !== key) {
+      await store.bucket.delete(oldKey);
+    }
+  } else if (key !== null && key !== oldKey) {
+    // The incumbent kept its row; drop the blob the losing write created.
+    await store.bucket.delete(key);
+  }
   invalidateCtxDocs(ctx);
 }
 
@@ -360,7 +502,17 @@ export async function setCtxConfig(
  * `x/`/`d/` removals in the Rust `Server::ctx_delete`.
  */
 export async function rmCtxDocs(store: ObjStore, ctx: string): Promise<void> {
-  await store.db.prepare("DELETE FROM ctx_doc WHERE ctx = ?").bind(ctx).run();
+  const res = await store.db
+    .prepare("DELETE FROM ctx_doc WHERE ctx = ? RETURNING r2_key")
+    .bind(ctx)
+    .all<{ r2_key: string | null }>();
+
+  const keys = res.results
+    .map((r) => r.r2_key)
+    .filter((k): k is string => k !== null && k.length > 0);
+  if (keys.length > 0) {
+    await store.bucket.delete(keys);
+  }
   invalidateCtxDocs(ctx);
 }
 

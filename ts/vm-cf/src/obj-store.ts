@@ -22,8 +22,12 @@ export interface ObjStore {
  * in neither. Rows written before this existed have `small_blob IS NULL` and
  * keep reading from R2 until they are re-put.
  *
- * NOTE: `migrations/0002_obj_inline_blob.sql` documents this threshold; keep
- * the two in sync if it changes.
+ * The same threshold governs `ctx_doc` payloads (see `ctx-store.ts`): context
+ * documents larger than this spill to R2 rather than bloating D1.
+ *
+ * NOTE: `migrations/0002_obj_inline_blob.sql` and
+ * `migrations/0003_ctx_doc_inline_blob.sql` document this threshold; keep them
+ * in sync if it changes.
  */
 export const MAX_INLINE_BYTES = 1024;
 
