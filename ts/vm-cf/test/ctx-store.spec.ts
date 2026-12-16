@@ -31,7 +31,8 @@ function stubStore(rows: { kind: string; data: Uint8Array }[]): {
         bind() {
           return {
             async all() {
-              return { results: rows };
+              // `r2_key: null` keeps every stub row on the inline path.
+              return { results: rows.map((r) => ({ r2_key: null, ...r })) };
             },
           };
         },

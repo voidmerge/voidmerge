@@ -116,6 +116,28 @@ describe("/_vm_/obj-backup-list", () => {
     expect(configMeta.endsWith(`/0/${config.toMsgpack().length}`)).toBe(true);
   });
 
+  it("lists and streams a spilled ctx_doc payload", async () => {
+    const config = new CtxConfig({ c: CTX, l: "x".repeat(2000) });
+    const bytes = config.toMsgpack();
+    expect(bytes.length).toBeGreaterThan(1024);
+    await setCtxConfig(store, config);
+
+    const metaList = await list();
+    expect(metaList).toHaveLength(1);
+    const meta = metaList[0];
+    expect(meta.startsWith(`d/${CTX}/config/`)).toBe(true);
+    expect(meta.endsWith(`/0/${bytes.length}`)).toBe(true);
+
+    const res = await req(
+      `/_vm_/obj-backup-get?meta=${encodeURIComponent(meta)}`,
+      {
+        headers: AUTH,
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes);
+  });
+
   it("excludes the s/ sysadmin tokens", async () => {
     await objPut(
       store,
