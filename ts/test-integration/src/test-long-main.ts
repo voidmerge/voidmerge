@@ -203,7 +203,7 @@ async function main(): Promise<void> {
   }
 
   const startMs = Date.now();
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   let shuttingDown = false;
   let signalCount = 0;
@@ -221,9 +221,11 @@ async function main(): Promise<void> {
 
   const onMsg = (input: { err?: Error; msg?: Message }): void => {
     if (input.err) {
-      waitForMsg?.reject(input.err);
-      waitForMsg = null;
-      listener = null;
+      // Tear the connection down through the one cleanup path so the listener,
+      // generation guard, and pending waiter are all reset consistently.
+      const waiter = waitForMsg;
+      void cleanupListener();
+      waiter?.reject(input.err);
       return;
     }
     const msg = input.msg;
@@ -337,7 +339,11 @@ async function main(): Promise<void> {
           detail: `unexpected payload: ${JSON.stringify(got)}`,
         };
       }
-      return { name: "msg", ok: true, detail: "received on reused connection" };
+      return {
+        name: "msg",
+        ok: true,
+        detail: `received ${got.length} bytes`,
+      };
     } catch (err) {
       await cleanupListener();
       return { name: "msg", ok: false, detail: errMsg(err) };
@@ -346,7 +352,7 @@ async function main(): Promise<void> {
     }
   };
 
-  let lastCronRuns: number | null = null;
+  let lastCronSecs: number | null = null;
   let lastCronProgressMs: number | null = null;
   const checkCron = async (): Promise<Check> => {
     try {
@@ -361,34 +367,40 @@ async function main(): Promise<void> {
         return { name: "cron", ok: false, detail: String(parsed.error) };
       }
 
+      // Progress is measured by the newest cron run's timestamp, not a total
+      // count: the marker objects expire, so the count is not monotonic.
+      const observed =
+        typeof parsed.lastCronSecs === "number" ? parsed.lastCronSecs : null;
       const runs = Number(parsed.cronRuns);
       const nowMs = Date.now();
       const age =
-        typeof parsed.lastCronSecs === "number"
-          ? Math.max(0, Math.floor(nowMs / 1000 - parsed.lastCronSecs))
-          : null;
+        observed === null
+          ? null
+          : Math.max(0, Math.floor(nowMs / 1000 - observed));
       const ageText = age === null ? "never" : `${age}s ago`;
 
       // The first observation only establishes a baseline; cron has not
       // necessarily run yet at this point.
-      if (lastCronRuns === null || lastCronProgressMs === null) {
-        lastCronRuns = runs;
+      if (lastCronProgressMs === null) {
+        lastCronSecs = observed;
         lastCronProgressMs = nowMs;
-        return { name: "cron", ok: true, detail: `baseline (${runs} total)` };
+        return { name: "cron", ok: true, detail: `baseline (last ${ageText})` };
       }
 
-      if (runs > lastCronRuns) {
-        const delta = runs - lastCronRuns;
-        lastCronRuns = runs;
+      const progressed =
+        observed !== null && (lastCronSecs === null || observed > lastCronSecs);
+
+      if (progressed) {
+        lastCronSecs = observed;
         lastCronProgressMs = nowMs;
         return {
           name: "cron",
           ok: true,
-          detail: `+${delta} runs, ${runs} total (last ${ageText})`,
+          detail: `last ${ageText} (${runs} recent runs)`,
         };
       }
 
-      // No new runs this round. Tolerate it while we are within the stall
+      // No newer run this round. Tolerate it while we are within the stall
       // window; fail only once cron has been quiet for too long.
       const stallMs = nowMs - lastCronProgressMs;
       if (stallMs >= CRON_STALL_MS) {
@@ -397,7 +409,7 @@ async function main(): Promise<void> {
           ok: false,
           detail: `no cron progress in ${Math.floor(
             stallMs / 1000,
-          )}s (${runs} total, last ${ageText})`,
+          )}s (last ${ageText})`,
         };
       }
 
@@ -422,7 +434,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
 
     if (timer !== undefined) {
-      clearInterval(timer);
+      clearTimeout(timer);
     }
     await cleanupListener();
 
@@ -499,8 +511,21 @@ async function main(): Promise<void> {
     }s)\n`,
   );
 
-  await report();
-  timer = setInterval(() => void report(), REPORT_INTERVAL_MS);
+  // Self-schedule each round only after the previous one finishes, so a slow or
+  // hung server can never cause overlapping rounds (which would corrupt the
+  // shared message waiter and cron accounting).
+  const loop = async (): Promise<void> => {
+    try {
+      await report();
+    } catch (err) {
+      process.stderr.write(`\nreport failed: ${errMsg(err)}\n`);
+    }
+    if (!shuttingDown) {
+      timer = setTimeout(() => void loop(), REPORT_INTERVAL_MS);
+    }
+  };
+
+  void loop();
 }
 
 try {

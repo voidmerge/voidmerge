@@ -9,6 +9,17 @@ import * as VM from "@voidmerge/voidmerge-code";
  */
 const CRON_INTERVAL_SECS = 60;
 
+/**
+ * How long each cron marker object lives, in seconds.
+ *
+ * The cron handler writes one marker object per run; without an expiry these
+ * accumulate forever (and eventually saturate the listing's `limit`). An hour
+ * bounds them to ~60 entries so the `status` listing always sees the newest
+ * run, and the store does not grow without bound. Keep this comfortably larger
+ * than the runner's cron stall window so the newest run stays visible.
+ */
+const CRON_OBJECT_EXPIRES_SECS = 3600;
+
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
@@ -72,9 +83,13 @@ VM.defineVoidMergeHandler(async (req) => {
       cronIntervalSecs: CRON_INTERVAL_SECS,
     });
   } else if (req instanceof VM.RequestCron) {
-    // Record each cron run as an object so the runner can count them.
+    // Record each cron run as a short-lived object so the runner can observe
+    // progress (a newer `lastCronSecs`) without the store growing forever.
     await VM.objPut({
-      meta: VM.ObjMeta.fromParts({ appPath: `cron-${Date.now()}` }),
+      meta: VM.ObjMeta.fromParts({
+        appPath: `cron-${Date.now()}`,
+        expiresSecs: Date.now() / 1000 + CRON_OBJECT_EXPIRES_SECS,
+      }),
       data: ENC.encode(Date.now().toString()),
     });
     return new VM.ResponseCronOk();
@@ -84,6 +99,9 @@ VM.defineVoidMergeHandler(async (req) => {
   } else if (req instanceof VM.RequestFn) {
     try {
       if (req.path === "" || req.path === "status") {
+        // The marker objects are short-lived (see CRON_OBJECT_EXPIRES_SECS), so
+        // this listing holds only recent runs. `lastCronSecs` is the progress
+        // signal; `cronRuns` is the count of retained markers (informational).
         const { metaList } = await VM.objList({
           appPathPrefix: "cron-",
           createdGt: 0.0,
