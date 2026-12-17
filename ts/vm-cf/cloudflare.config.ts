@@ -7,15 +7,9 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
  * config file can target several Cloudflare environments (see the
  * `deploy-vm-cf` GitHub workflow).
  *
- * `VM_CF_ROUTES` is a comma-separated list of fetch route patterns, e.g.
- * `vm.example.com/*,api.example.com/*`. When unset (local dev, tests, or a
- * build that does not pass routes) the Worker is deployed with no fetch
- * routes, matching the previous behavior.
+ * Fetch routes are deliberately not configured here; they are managed outside
+ * this deploy workflow.
  */
-const routes = (process.env.VM_CF_ROUTES ?? "")
-  .split(",")
-  .map((route) => route.trim())
-  .filter(Boolean);
 
 /**
  * The D1 database id used for the context/object index. Falls back to the
@@ -50,8 +44,6 @@ export default defineConfig(({ mode }) => {
         // context-list refresh. Cron execution itself happens in the Scheduler
         // Durable Object, not here.
         triggers.scheduled({ schedule: "*/15 * * * *" }),
-        // Fetch routes, one per entry in `VM_CF_ROUTES`.
-        ...routes.map((pattern) => triggers.fetch({ pattern })),
       ],
       exports: {
         Msg: exports.durableObject({ storage: "sqlite" }),
