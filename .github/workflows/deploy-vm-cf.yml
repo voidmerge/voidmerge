@@ -6,8 +6,8 @@
 # This workflow builds and deploys `ts/vm-cf` to Cloudflare using the `cf` CLI
 # (`cf deploy`). It is triggered manually and takes a single input,
 # `environment`, which selects a GitHub Environment. The chosen environment
-# supplies the account id, routes, and credentials, and also names the job in
-# the Actions run history (e.g. "Deploy vm-cf (production)").
+# supplies the account id and credentials, and also names the job in the
+# Actions run history (e.g. "Deploy vm-cf (production)").
 #
 # Each environment deploys its own Worker named `vm-cf-<environment>`, with the
 # D1 database (`db-ctx-<environment>`) and R2 bucket (`vm-obj-<environment>`)
@@ -22,7 +22,6 @@
 #    Dashboard: My Profile -> API Tokens -> Create Token.
 #    Grant it, for the target account only:
 #      - Workers Scripts: Edit        (deploy the Worker and Durable Objects)
-#      - Workers Routes: Edit         (apply fetch routes)
 #      - Workers KV / D1: Edit        (bindings + migrations)
 #      - Workers R2 Storage: Edit     (the `vm-obj-<env>` bucket binding)
 #      - Account Settings: Read       (resolve the account)
@@ -45,8 +44,6 @@
 # 4. Configure the environment's variables and secret
 #    In the environment, under "Environment variables":
 #      CLOUDFLARE_ACCOUNT_ID  (Variable)  the target Cloudflare account id
-#      VM_CF_ROUTES           (Variable)  comma-separated fetch route patterns,
-#                                         e.g. "vm.example.com/*,api.example.com/*"
 #      VM_CF_DB_CTX_ID        (Variable)  the id of this environment's
 #                                         `db-ctx-<env>` D1 database (from step
 #                                         2; required so migrations can run)
@@ -70,7 +67,7 @@
 #   3. applies any unapplied D1 migrations to `VM_CF_DB_CTX_ID`;
 #   4. deploys the Worker (`cf deploy --mode <env>`) with `VM_SYS_ADMIN_TOKENS`
 #      injected from the environment secret via `--secrets-file`;
-#   5. applies the fetch routes and cron triggers from `cloudflare.config.ts`.
+#   5. applies the cron triggers from `cloudflare.config.ts`.
 #
 # To add an environment, add it to the `options` list under `workflow_dispatch`
 # and create the matching GitHub Environment with the variables/secret above.
@@ -106,7 +103,6 @@ jobs:
     env:
       CF_SEND_TELEMETRY: "false"
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-      VM_CF_ROUTES: ${{ vars.VM_CF_ROUTES }}
       VM_CF_DB_CTX_ID: ${{ vars.VM_CF_DB_CTX_ID }}
     steps:
       - name: Preflight
@@ -118,7 +114,7 @@ jobs:
           VM_SYS_ADMIN_TOKENS: ${{ secrets.VM_SYS_ADMIN_TOKENS }}
         run: |
           missing=0
-          for name in CLOUDFLARE_ACCOUNT_ID VM_CF_ROUTES VM_CF_DB_CTX_ID CLOUDFLARE_API_TOKEN VM_SYS_ADMIN_TOKENS; do
+          for name in CLOUDFLARE_ACCOUNT_ID VM_CF_DB_CTX_ID CLOUDFLARE_API_TOKEN VM_SYS_ADMIN_TOKENS; do
             if [ -z "${!name}" ]; then
               echo "::error::Required variable/secret '$name' is not set for environment '${{ inputs.environment }}'."
               missing=1
@@ -171,9 +167,9 @@ jobs:
             --mode "${{ inputs.environment }}" \
             --secrets-file "$RUNNER_TEMP/vm-cf-secrets.env"
 
-      - name: Apply routes and cron triggers
-        # Routes/cron come from `cloudflare.config.ts`; reuse the build from the
-        # deploy step (`--prebuilt`).
+      - name: Apply cron triggers
+        # Cron comes from `cloudflare.config.ts`; reuse the build from the
+        # deploy step (`--prebuilt`). Fetch routes are not managed here.
         working-directory: ts/vm-cf
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
