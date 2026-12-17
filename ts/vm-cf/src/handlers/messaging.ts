@@ -1,5 +1,6 @@
 import { MessageApp } from "@voidmerge/voidmerge-types";
 import { DurableObject } from "cloudflare:workers";
+import { msgNamespace } from "../do-ns.js";
 import { configureLog, log } from "../log.js";
 import { base64UrlNoPad } from "../obj-store.js";
 import type { App } from "../types.js";
@@ -101,7 +102,7 @@ export function registerMessaging(app: App): void {
     }
 
     const ctx = c.req.param("ctx");
-    return c.env.MSG.getByName(ctx).fetch(c.req.raw);
+    return msgNamespace(c.env).getByName(ctx).fetch(c.req.raw);
   });
 }
 

@@ -14,6 +14,12 @@
 # bound to it. The names are derived from the `--mode` passed to `cf deploy`, so
 # environments do not clobber one another and can share a Cloudflare account.
 #
+# An environment may also pin its data to a Cloudflare jurisdiction by setting
+# the `VM_CF_JURISDICTION` variable (for example `eu`). The jurisdiction is
+# applied to the D1/R2 bindings and to the `MSG`/`CRON` Durable Object
+# namespaces, so the environment's data stays inside that boundary. `eu` and
+# `eu-staging` are configured this way.
+#
 # ─────────────────────────────────────────────────────────────────────────────
 # ONE-TIME SETUP
 # ─────────────────────────────────────────────────────────────────────────────
@@ -35,6 +41,14 @@
 #      cf r2 buckets create --name vm-obj-<env>
 #    The Worker and its Durable Object namespaces are created on first deploy.
 #
+#    For a jurisdiction-pinned environment (for example `eu`), create the
+#    resources inside the jurisdiction. A jurisdiction is immutable once set:
+#      cf d1 create --name db-ctx-eu --jurisdiction eu
+#      cf r2 buckets create --name vm-obj-eu --cf-r2-jurisdiction eu
+#    and create the matching GitHub Environment with `VM_CF_JURISDICTION=eu`
+#    (step 4). A location hint alone (`--location-hint`) is best-effort and is
+#    not a residency guarantee.
+#
 # 3. Create a GitHub Environment for each target
 #    Repo: Settings -> Environments -> New environment.
 #    Use the same names as the workflow's `environment` input
@@ -47,13 +61,19 @@
 #      VM_CF_DB_CTX_ID        (Variable)  the id of this environment's
 #                                         `db-ctx-<env>` D1 database (from step
 #                                         2; required so migrations can run)
+#      VM_CF_JURISDICTION     (Variable)  optional data-residency jurisdiction
+#                                         (`eu`, `us`, ...); leave unset for
+#                                         none. Set to `eu` for `eu` /
+#                                         `eu-staging`.
 #    Under "Environment secrets":
 #      CLOUDFLARE_API_TOKEN   (Secret)    the token from step 1
 #      VM_SYS_ADMIN_TOKENS    (Secret)    comma-delimited sysadmin tokens, bound
 #                                         to the Worker's VM_SYS_ADMIN_TOKENS
 #
 #    A missing variable/secret fails the preflight step below with a clear
-#    message rather than partway through a deploy.
+#    message rather than partway through a deploy. The preflight also requires
+#    the `eu` / `eu-staging` environments to set `VM_CF_JURISDICTION=eu`, so a
+#    residency pin cannot be forgotten.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 # USAGE
@@ -85,6 +105,8 @@ on:
         options:
           - staging
           - production
+          - eu
+          - eu-staging
 
 # Serialize deploys per environment; never cancel an in-flight deploy.
 concurrency:
@@ -104,6 +126,11 @@ jobs:
       CF_SEND_TELEMETRY: "false"
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       VM_CF_DB_CTX_ID: ${{ vars.VM_CF_DB_CTX_ID }}
+      # Data-residency jurisdiction for the deployment (`eu`, `us`, ...), or
+      # empty for none. Read by `cloudflare.config.ts` to configure the D1/R2
+      # bindings and to set the Worker's `VM_CF_JURISDICTION` binding. Optional
+      # so non-EU environments can leave it unset.
+      VM_CF_JURISDICTION: ${{ vars.VM_CF_JURISDICTION }}
     steps:
       - name: Preflight
         # Fail fast with a clear message. An unknown `environment` input makes
@@ -120,6 +147,17 @@ jobs:
               missing=1
             fi
           done
+          # The EU environments must pin their data residency, or a deploy would
+          # silently create a non-EU instance. Keep this list in sync with the
+          # jurisdiction-pinned environments in the setup notes above.
+          case "${{ inputs.environment }}" in
+            eu|eu-staging)
+              if [ "${VM_CF_JURISDICTION}" != "eu" ]; then
+                echo "::error::Environment '${{ inputs.environment }}' must set VM_CF_JURISDICTION=eu."
+                missing=1
+              fi
+              ;;
+          esac
           exit "$missing"
 
       - name: Checkout

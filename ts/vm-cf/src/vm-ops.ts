@@ -1,6 +1,7 @@
 import { parseObjMeta } from "@voidmerge/voidmerge-types";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { putCtxObject } from "./ctx-obj.js";
+import { msgNamespace } from "./do-ns.js";
 import { internalServerError, notFound } from "./errors.js";
 import type { Msg } from "./handlers/messaging.js";
 import { configureLog, log } from "./log.js";
@@ -192,7 +193,7 @@ export class VmOps extends WorkerEntrypoint<Env, VmOpsProps> {
   #msg(): DurableObjectStub<Msg> {
     // The `MSG` binding references the worker by name, so the generated `Env`
     // type is the untyped `DurableObjectNamespace`; apply the `Msg` RPC shape.
-    const ns = this.env.MSG as unknown as DurableObjectNamespace<Msg>;
+    const ns = msgNamespace(this.env) as unknown as DurableObjectNamespace<Msg>;
     return ns.getByName(this.#ctx());
   }
 

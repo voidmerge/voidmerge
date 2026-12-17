@@ -7,6 +7,7 @@ import type { Context } from "hono";
 import { requireCtxAdmin, requireSysAdmin } from "../auth.js";
 import { objBackupGet, objBackupList, objBackupPut } from "../backup.js";
 import { rmCtxDocs, setCtxConfig, setCtxSetup } from "../ctx-store.js";
+import { msgNamespace, schedulerNamespace } from "../do-ns.js";
 import { badRequest, notFound, notImplemented } from "../errors.js";
 import { log } from "../log.js";
 import { validateStripeConfig, type StripeUsageConfig } from "../meter.js";
@@ -56,7 +57,7 @@ function scheduler(c: Context<{ Bindings: Env }>): {
   getStripeConfig(): Promise<StripeUsageConfig | null>;
   setStripeConfig(config: StripeUsageConfig): Promise<void>;
 } {
-  const ns = c.env.CRON as unknown as DurableObjectNamespace;
+  const ns = schedulerNamespace(c.env);
   return ns.getByName(SCHEDULER_NAME) as unknown as {
     invalidate(ctx: string): Promise<void>;
     forget(ctx: string): Promise<void>;
@@ -72,7 +73,7 @@ function scheduler(c: Context<{ Bindings: Env }>): {
  * shape is applied via a cast (mirrors {@link VmOps} in `vm-ops.ts`).
  */
 function msgDo(c: Context<{ Bindings: Env }>): DurableObjectNamespace<Msg> {
-  return c.env.MSG as unknown as DurableObjectNamespace<Msg>;
+  return msgNamespace(c.env) as unknown as DurableObjectNamespace<Msg>;
 }
 
 /**
