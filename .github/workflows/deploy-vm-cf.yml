@@ -94,6 +94,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 name: Deploy vm-cf
+run-name: Deploy vm-cf (${{ inputs.environment }})
 
 on:
   workflow_dispatch:
