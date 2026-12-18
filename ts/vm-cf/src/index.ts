@@ -1,4 +1,5 @@
 import { createApp } from "./app.js";
+import { schedulerNamespace } from "./do-ns.js";
 import { configureLog, errDetail, log } from "./log.js";
 import { SCHEDULER_NAME } from "./scheduler.js";
 
@@ -44,7 +45,7 @@ export default {
     // configure the logger here.
     configureLog(env);
     log.diag("scheduled: watchdog ensure");
-    const ns = env.CRON as unknown as DurableObjectNamespace;
+    const ns = schedulerNamespace(env);
     const stub = ns.getByName(SCHEDULER_NAME) as unknown as {
       ensure(): Promise<void>;
     };

@@ -18,6 +18,20 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
  */
 const dbCtxId = process.env.VM_CF_DB_CTX_ID || DB_CTX_ID;
 
+/**
+ * The data-residency jurisdiction this deployment is pinned to, read from the
+ * process environment so a GitHub Environment can set it (see the
+ * `deploy-vm-cf` workflow, which passes `VM_CF_JURISDICTION`). Empty/absent
+ * means no jurisdiction.
+ *
+ * The same value drives two things that must agree:
+ * - the D1/R2 bindings below, so resources are created/validated in the
+ *   jurisdiction, and
+ * - the `VM_CF_JURISDICTION` Worker binding, which the runtime reads to scope
+ *   the `MSG`/`CRON` Durable Object namespaces via `namespace.jurisdiction()`.
+ */
+const jurisdiction = process.env.VM_CF_JURISDICTION || undefined;
+
 export default defineConfig(({ mode }) => {
   // A mode (passed via `cf deploy --mode <env>`) deploys a separate Worker per
   // environment. The Durable Object bindings below must reference this same
@@ -61,6 +75,7 @@ export default defineConfig(({ mode }) => {
         DB_CTX: bindings.d1({
           name: d1Name,
           id: dbCtxId,
+          jurisdiction,
         }),
         // Comma-delimited sysadmin tokens, mirroring the Rust server's
         // `VM_SYS_ADMIN_TOKENS`. Locally set it in `.dev.vars`; when deployed,
@@ -73,7 +88,13 @@ export default defineConfig(({ mode }) => {
           worker: name,
           exportName: "Scheduler",
         }),
-        R2_OBJ: bindings.r2({ name: r2Name }),
+        // Data-residency jurisdiction for the object store. Empty/absent means
+        // no jurisdiction; see the `jurisdiction` const above.
+        R2_OBJ: bindings.r2({ name: r2Name, jurisdiction }),
+        // The deployment's data-residency jurisdiction, or `""` when none. The
+        // runtime reads this to scope Durable Object namespaces (see
+        // `src/do-ns.ts`) and to expose the setting to handlers.
+        VM_CF_JURISDICTION: bindings.text(jurisdiction ?? ""),
       },
     },
   };

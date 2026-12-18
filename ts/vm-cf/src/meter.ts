@@ -1,3 +1,4 @@
+import { schedulerNamespace } from "./do-ns.js";
 import { badRequest } from "./errors.js";
 import { log } from "./log.js";
 
@@ -244,7 +245,7 @@ export function recordMeters(
 
   let promise: Promise<void>;
   try {
-    const ns = env.CRON as unknown as DurableObjectNamespace;
+    const ns = schedulerNamespace(env);
     const stub = ns.getByName(SCHEDULER_NAME) as unknown as MeterRpc;
     promise = stub.recordMeters(ctx, filtered);
   } catch (err) {

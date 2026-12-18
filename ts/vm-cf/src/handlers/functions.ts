@@ -4,6 +4,7 @@ import { notFound } from "../errors.js";
 import { DEFAULT_HEAP_BYTES, runFn } from "../fn-runner.js";
 import { log } from "../log.js";
 import type { ObjStore } from "../obj-store.js";
+import { withEuCountryHeader } from "../region.js";
 import type { App } from "../types.js";
 
 /**
@@ -77,7 +78,7 @@ async function handleFn(
     waitUntil: (promise) => c.executionCtx.waitUntil(promise),
     method: c.req.method,
     path,
-    headers: headerRecord(c.req.raw.headers),
+    headers: withEuCountryHeader(headerRecord(c.req.raw.headers), c.req.raw),
     body,
   });
 }
