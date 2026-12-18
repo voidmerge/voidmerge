@@ -94,9 +94,19 @@ VM.defineVoidMergeHandler(async (req) => {
     });
     return new VM.ResponseCronOk();
   } else if (req instanceof VM.RequestObjCheck) {
-    // approve everything
+    // Reject one magic app-path so the runner can exercise the
+    // "RequestObjCheck error" path; approve everything else.
+    if (req.meta.appPath().startsWith("objreject-")) {
+      throw new Error("objCheck rejected by test");
+    }
     return new VM.ResponseObjCheckOk();
   } else if (req instanceof VM.RequestFn) {
+    // Deliberately uncaught: exercises the "RequestFn error" path. This must
+    // sit outside the try/catch below, or the error would be swallowed into a
+    // normal `{ ok: false }` body instead of an error response.
+    if (req.path === "fn-throw") {
+      throw new Error("intentional RequestFn error");
+    }
     try {
       if (req.path === "" || req.path === "status") {
         // The marker objects are short-lived (see CRON_OBJECT_EXPIRES_SECS), so
@@ -131,6 +141,32 @@ VM.defineVoidMergeHandler(async (req) => {
           await VM.msgSend({ msgId, msg: req.body });
         }
         return jsonRes({ ok: true, sent: msgIdList.length });
+      } else if (req.path === "obj-reject") {
+        // An obj-put whose app-path trips the RequestObjCheck rejection above;
+        // the call must reject and the write must not land.
+        let rejected = false;
+        let detail = "";
+        try {
+          await VM.objPut({
+            meta: VM.ObjMeta.fromParts({
+              appPath: `objreject-${Date.now()}`,
+            }),
+            data: ENC.encode("should be rejected"),
+          });
+        } catch (err) {
+          rejected = true;
+          detail = err instanceof Error ? err.message : String(err);
+        }
+        return jsonRes({ ok: rejected, rejected, detail });
+      } else if (req.path === "fn-hang") {
+        // Park past the server's execution timeout so it must abort us. Use a
+        // real timer rather than a bare unresolved promise: a pending timer
+        // keeps the invocation alive at ~0 CPU, so this exercises the
+        // wall-clock deadline. (An unresolved promise with no pending handle is
+        // instead torn down immediately by workerd, and a busy-wait would block
+        // the event loop so the deadline could never fire.) The timer is longer
+        // than any server timeout, so the try/catch below is unreachable.
+        await new Promise<void>((resolve) => setTimeout(resolve, 60_000));
       }
       return jsonRes({ ok: false, error: `unknown path: ${req.path}` });
     } catch (err) {
