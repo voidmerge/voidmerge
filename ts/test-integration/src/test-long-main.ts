@@ -57,6 +57,13 @@ const CRON_STALL_MS = 300_000;
 const TIMEOUT_SECS = 10.0;
 const MAX_HEAP_BYTES = 33554432;
 
+/**
+ * Client-side deadline for the `fn-hang` check. Must sit above the server's
+ * execution timeout ({@link TIMEOUT_SECS}), so a rejection near this value
+ * means the *client* aborted rather than the server.
+ */
+const FN_HANG_TIMEOUT_MS = 25_000;
+
 interface Opts {
   url: string;
   token: string;
@@ -425,6 +432,113 @@ async function main(): Promise<void> {
     }
   };
 
+  // --- negative checks ---
+
+  // The bundle throws uncaught on this path, so the server must turn it into a
+  // non-2xx (500) and the client must reject.
+  const checkFnError = async (): Promise<Check> => {
+    try {
+      await fnCall({ url, ctx, path: "fn-throw" });
+      return {
+        name: "fn-err",
+        ok: false,
+        detail: "fn-throw unexpectedly succeeded",
+      };
+    } catch (err) {
+      return { name: "fn-err", ok: true, detail: errMsg(err) };
+    }
+  };
+
+  // The bundle's obj-put on this path must be rejected by RequestObjCheck.
+  const checkObjCheckError = async (): Promise<Check> => {
+    try {
+      const { body } = await fnCall({ url, ctx, path: "obj-reject" });
+      const parsed = decodeJson(body) as {
+        ok?: boolean;
+        detail?: string;
+        error?: unknown;
+      };
+      return parsed.ok
+        ? {
+            name: "objchk",
+            ok: true,
+            detail: parsed.detail || "objPut rejected as expected",
+          }
+        : {
+            name: "objchk",
+            ok: false,
+            detail: `objPut was not rejected: ${String(parsed.error ?? "")}`,
+          };
+    } catch (err) {
+      return { name: "objchk", ok: false, detail: errMsg(err) };
+    }
+  };
+
+  // The bundle parks forever on this path; the server's execution timeout must
+  // abort it well before our client deadline, and the error must look like a
+  // timeout (not a client-side abort).
+  const checkFnTimeout = async (): Promise<Check> => {
+    const startMs = Date.now();
+    try {
+      await fnCall({
+        url,
+        ctx,
+        path: "fn-hang",
+        timeoutMs: FN_HANG_TIMEOUT_MS,
+      });
+      return {
+        name: "fn-tout",
+        ok: false,
+        detail: "fn-hang unexpectedly succeeded",
+      };
+    } catch (err) {
+      const elapsedMs = Date.now() - startMs;
+      if (elapsedMs >= FN_HANG_TIMEOUT_MS - 1000) {
+        return {
+          name: "fn-tout",
+          ok: false,
+          detail: `client aborted before server timeout (${elapsedMs}ms)`,
+        };
+      }
+      const msg = errMsg(err);
+      if (!msg.toLowerCase().includes("timeout")) {
+        return {
+          name: "fn-tout",
+          ok: false,
+          detail: `unexpected error: ${msg}`,
+        };
+      }
+      return {
+        name: "fn-tout",
+        ok: true,
+        detail: `server timed out after ${elapsedMs}ms`,
+      };
+    }
+  };
+
+  // After the timeout above, the context must still answer normal requests —
+  // this is the leak/wedge check that motivates running the negative checks on
+  // every round.
+  const checkFnRecovered = async (): Promise<Check> => {
+    try {
+      const { body } = await fnCall({ url, ctx, path: "status" });
+      const parsed = decodeJson(body);
+      return parsed.ok
+        ? {
+            name: "recover",
+            ok: true,
+            detail: "context responsive after timeout",
+          }
+        : {
+            name: "recover",
+            ok: false,
+            detail: `status failed: ${String(parsed.error)}`,
+          };
+    } catch (err) {
+      return { name: "recover", ok: false, detail: errMsg(err) };
+    }
+  };
+
   // --- shutdown ---
 
   const shutdown = async (reason: string, code: number): Promise<void> => {
@@ -475,6 +589,10 @@ async function main(): Promise<void> {
       await checkObj(),
       await checkMsg(),
       await checkCron(),
+      await checkFnError(),
+      await checkObjCheckError(),
+      await checkFnTimeout(),
+      await checkFnRecovered(),
     ];
 
     let errors = 0;
