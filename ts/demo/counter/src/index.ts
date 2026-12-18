@@ -87,6 +87,8 @@ VM.onObjCheck(async (req) => {
 // Main api handler.
 VM.onFn(async (req) => {
   try {
+    let isEuCountry = req.headers["x-vm-is-eu-country"] === "1";
+
     // delete rm
     await remove(META_RM);
 
@@ -100,7 +102,7 @@ VM.onFn(async (req) => {
     const cronCount = await getCurrent(META_CRON);
 
     // generate display text
-    const output = `rmCount: ${rmCount}\npageLoadCount: ${pageCount}\ncronMinuteCount: ${cronCount}\n`;
+    const output = `rmCount: ${rmCount}\npageLoadCount: ${pageCount}\ncronMinuteCount: ${cronCount}\nisEuCountry: ${isEuCountry}\n`;
 
     // return the response
     return new VM.ResponseFnOk().text(output);
